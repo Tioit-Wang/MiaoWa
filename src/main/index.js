@@ -1,12 +1,15 @@
-import { app, BrowserWindow, ipcMain, dialog, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog, session, shell } from 'electron';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { SettingsStore, PROVIDER_PRESETS } from './settings.js';
 import { AiService } from './ai/service.js';
-import { testConnection, humanizeError, presetFor } from './ai/provider.js';
-import { resolveProxy, systemProxyFor, applySessionProxy, testProxy } from './net.js';
+import { ProjectSkills } from './ai/project-skills.js';
+import { testConnection, humanizeError } from './ai/provider.js';
+import { applyNetworkSettings, testProxy } from './net.js';
+import { discoverModels } from './ai/discovery.js';
+import { ModelMetadata } from './ai/model-metadata.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isDev = !app.isPackaged;
@@ -24,7 +27,7 @@ function resolveDataDir() {
 function resolveCoreBin() {
   const name = process.platform === 'win32' ? 'miaowa-core.exe' : 'miaowa-core';
   const candidates = isDev
-    ? [path.join(__dirname, '../../crates/miaowa-core/target/release', name)]
+    ? ['release','debug'].map(mode=>path.join(__dirname,'../../crates/miaowa-core/target',mode,name)).filter(c=>fs.existsSync(c)).sort((a,b)=>fs.statSync(b).mtimeMs-fs.statSync(a).mtimeMs)
     : [path.join(process.resourcesPath, 'bin', name)];
   for (const c of candidates) if (fs.existsSync(c)) return c;
   return null;
@@ -118,6 +121,18 @@ let core = null;
 let ai = null;
 let mainWindow = null;
 
+// Await the currently open editor, not a stale renderer snapshot captured at send time.
+async function flushEditor(bookId = null) {
+  const wc = mainWindow?.webContents;
+  if (!wc || wc.isDestroyed()) throw new Error('编辑窗口不可用，未执行写入。');
+  let timer;
+  try {
+    const check = 'window.MW_PREPARE_WRITE ? window.MW_PREPARE_WRITE(' + JSON.stringify(bookId) + ') : false';
+    const ok = await Promise.race([wc.executeJavaScript(check), new Promise(resolve => {timer=setTimeout(()=>resolve(false),10000)})]);
+    if (!ok) throw new Error('编辑器未能保存当前修改，已取消本次写入。');
+  } finally { clearTimeout(timer); }
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1440,
@@ -136,6 +151,13 @@ function createWindow() {
       sandbox: false,
       spellcheck: false,
     },
+  });
+
+  const win=mainWindow; let closingWindow=false, flushed=false;
+  win.on('close', e=>{
+    if(flushed || closing || win.webContents.isDestroyed() || win.webContents.isCrashed()) return;
+    e.preventDefault(); if(closingWindow)return; closingWindow=true;
+    flushEditor().then(()=>{flushed=true;win.close()}).catch(err=>{closingWindow=false;void dialog.showMessageBox(win,{type:'warning',message:err.message});});
   });
 
   mainWindow.once('ready-to-show', () => mainWindow.show());
@@ -221,6 +243,29 @@ function createWindow() {
           r.aiSession = sess.ok ? 'ok' : String(sess.error || '').slice(0, 40);
 
           r.toolCount = (await window.miaowa.ai.catalog()).tools.length;
+
+          // 测量 AI 面板实际布局：滚动容器高度、是否溢出、消息区是否可滚
+          const geo = (sel) => {
+            const el = document.querySelector(sel);
+            if (!el) return null;
+            const b = el.getBoundingClientRect();
+            const cs = getComputedStyle(el);
+            return {
+              h: Math.round(b.height),
+              scrollH: el.scrollHeight,
+              clientH: el.clientHeight,
+              canScroll: el.scrollHeight > el.clientHeight + 2,
+              overflowY: cs.overflowY,
+              flex: cs.flex,
+              minH: cs.minHeight,
+            };
+          };
+          r.geoColAi = geo('#panel-ai');
+          r.geoOldThread = geo('#thread');
+          r.geoAiMessages = geo('#ai-messages');
+          r.geoComposer = geo('.composer');
+          r.oldThreadPresent = !!document.querySelector('#thread');
+          r.aiMessagesPresent = !!document.querySelector('#ai-messages');
           return r;
         })()`);
         console.log('SMOKE ' + JSON.stringify(out));
@@ -235,6 +280,8 @@ function createWindow() {
     mainWindow.webContents.send('win:maximized', mainWindow.isMaximized());
   mainWindow.on('maximize', emitMax);
   mainWindow.on('unmaximize', emitMax);
+  mainWindow.webContents.on('will-navigate', e => e.preventDefault());
+  mainWindow.webContents.on('will-attach-webview', e => e.preventDefault());
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/.test(url)) shell.openExternal(url);
     return { action: 'deny' };
@@ -248,8 +295,15 @@ app.whenReady().then(() => {
   // 设置与 AI 运行时。settings.json 放在 userData 下（与 workspace 同级），
   // 这样 --data-dir 便携模式换稿子不会顺带把 key 弄丢。
   const settingsStore = new SettingsStore(path.join(app.getPath('userData')));
+  const metadata = new ModelMetadata(app.getPath('userData'));
+  const projectSkills = new ProjectSkills(dataDir);
   ai = new AiService({
     bridge: core,
+    projectSkills, beforeMutate: flushEditor,
+    metadata,
+    confirmDelete: async message => mainWindow && !mainWindow.isDestroyed() && (await dialog.showMessageBox(mainWindow, {
+      type: 'warning', title: '确认 AI 删除', message, buttons: ['取消', '删除'], defaultId: 0, cancelId: 0,
+    })).response === 1,
     onEvent: (payload) => {
       try {
         mainWindow?.webContents.send('ai:event', payload);
@@ -259,25 +313,13 @@ app.whenReady().then(() => {
     },
   });
 
-  /** 每次设置变化都要重新算代理，并把它装到 Electron session 上 */
-  const applyNetwork = async () => {
-    const settings = settingsStore.runtime();
-    const sysProxy = settings.network.mode === 'system' ? await systemProxyFor(mainWindow) : '';
-    const proxyUrl = resolveProxy(settings, sysProxy);
-    await applySessionProxy(mainWindow, proxyUrl);
-    return { proxyUrl, settings };
-  };
-
-  /** 测试连接：用未保存的草稿也能测 */
-  const settingsForTest = (draft) => {
-    const merged = settingsStore.runtime();
-    if (draft && typeof draft === 'object') {
-      if (draft.model) merged.model = { ...merged.model, ...draft.model };
-      if (draft.network) merged.network = { ...merged.network, ...draft.network };
-      // 草稿里的 apiKey 是用户刚输入的明文
-      if (!merged.model.apiKey && draft.model?.apiKey) merged.model.apiKey = draft.model.apiKey;
-    }
-    return merged;
+  const liveNetwork = session.defaultSession;
+  ai.setProxy(liveNetwork.fetch.bind(liveNetwork));
+  let networkReady = applyNetworkSettings(liveNetwork, settingsStore.get().network).then(() => null, e => e);
+  const probeNetwork = session.fromPartition('miaowa-settings-probe');
+  const fetchForDraft = async settings => {
+    await applyNetworkSettings(probeNetwork, settings.network);
+    return probeNetwork.fetch.bind(probeNetwork);
   };
 
   ipcMain.handle('core:invoke', async (_e, { cmd, args }) => {
@@ -290,20 +332,25 @@ app.whenReady().then(() => {
   });
 
   /* ---------------- 设置 ---------------- */
-  ipcMain.handle('settings:get', async () => {
-    try {
-      const r = await applyNetwork();
-      return { ...settingsStore.get(), effectiveProxy: r.proxyUrl };
-    } catch (err) {
-      console.error('[settings:get]', err);
-      return settingsStore.get();
-    }
+  ipcMain.handle('settings:get', () => settingsStore.get());
+  ipcMain.handle('project-skills:list', async (_e, {bookId}) => projectSkills.list(bookId, settingsStore.get().skills));
+  ipcMain.handle('project-skills:set', async (_e, {bookId,names}) => {
+    await core.invoke('read_book', {id:bookId});
+    const result = await projectSkills.set(bookId, names, settingsStore.get().skills);
+    ai.invalidateProject(bookId);
+    return result;
   });
 
   ipcMain.handle('settings:set', async (_e, { patch }) => {
+    // Validate the network draft before persisting it, so an invalid URL cannot break next startup.
+    if (patch?.network) await fetchForDraft(settingsStore.runtime(patch));
     const saved = settingsStore.update(patch || {});
-    const r = await applyNetwork();
-    return { ...saved, effectiveProxy: r.proxyUrl };
+    if (patch?.network) {
+      networkReady = applyNetworkSettings(liveNetwork, saved.network).then(() => null, e => e);
+      const error = await networkReady;
+      if (error) throw error;
+    }
+    return saved;
   });
 
   ipcMain.handle('settings:presets', async () => PROVIDER_PRESETS);
@@ -311,14 +358,9 @@ app.whenReady().then(() => {
   /* ---------------- 模型 / 网络探活 ---------------- */
   ipcMain.handle('ai:test', async (_e, { settings: draft } = {}) => {
     try {
-      const merged = settingsForTest(draft);
-      const r = await applyNetwork();
-      if (r.proxyUrl) {
-        const res = await testConnection(merged, merged.model.apiKey || '', { timeoutMs: 25000 });
-        return res;
-      }
-      // 有代理时走全局 dispatcher（applyNetwork 已经设好），这里复用同一路径
-      return await testConnection(merged, merged.model.apiKey || '', { timeoutMs: 25000 });
+      const merged = settingsStore.runtime(draft);
+      merged.modelMetadata = metadata.selected(merged, merged.model.apiKey);
+      return await testConnection(merged, merged.model.apiKey, { fetchImpl: await fetchForDraft(merged) });
     } catch (err) {
       return { ok: false, error: humanizeError(err?.message || String(err)) };
     }
@@ -326,9 +368,19 @@ app.whenReady().then(() => {
 
   ipcMain.handle('net:testProxy', async (_e, { settings: draft } = {}) => {
     try {
-      const merged = settingsForTest(draft);
-      const sysProxy = merged.network.mode === 'system' ? await systemProxyFor(mainWindow) : '';
-      return await testProxy(merged, sysProxy);
+      const merged = settingsStore.runtime(draft);
+      return await testProxy(merged, await fetchForDraft(merged));
+    } catch (err) {
+      return { ok: false, error: humanizeError(err?.message || String(err)) };
+    }
+  });
+
+  /* ---------------- 模型列表（主动发现） ---------------- */
+  ipcMain.handle('ai:models:list', async (_e, { settings: draft, force } = {}) => {
+    try {
+      const merged = settingsStore.runtime(draft);
+      const fetchImpl = await fetchForDraft(merged);
+      return await discoverModels(merged, merged.model.apiKey, { force: !!force, fetchImpl, metadata, catalogFetch: fetchImpl });
     } catch (err) {
       return { ok: false, error: humanizeError(err?.message || String(err)) };
     }
@@ -337,15 +389,16 @@ app.whenReady().then(() => {
   /* ---------------- AI 会话 ---------------- */
   ipcMain.handle('ai:session:create', async (_e, { title, bookId } = {}) => {
     try {
-      if (bookId) ai.setBook(bookId);
-      const session = ai.createSession({ settings: settingsStore.runtime(), title });
+      const error = await networkReady;
+      if (error) throw error;
+      const session = await ai.createSession({ settings: settingsStore.runtime(), title, bookId });
       return { ok: true, session };
     } catch (err) {
       return { ok: false, error: humanizeError(err?.message || String(err)) };
     }
   });
 
-  ipcMain.handle('ai:session:delete', async (_e, { sessionId } = {}) => ({ ok: ai.dispose(sessionId) }));
+  ipcMain.handle('ai:session:delete', async (_e, { sessionId } = {}) => ({ ok: await ai.dispose(sessionId) }));
 
   ipcMain.handle('ai:session:history', async (_e, { sessionId } = {}) => ({
     ok: true,
@@ -359,7 +412,7 @@ app.whenReady().then(() => {
 
   ipcMain.handle('ai:send', async (_e, { sessionId, text, context } = {}) => {
     try {
-      await ai.send({ sessionId, text, context });
+      await ai.send({ sessionId, text, context, settings: settingsStore.runtime() });
       return { ok: true };
     } catch (err) {
       const error = humanizeError(err?.message || String(err));
@@ -424,8 +477,17 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => {
-  core?.dispose();
   if (process.platform !== 'darwin') app.quit();
+  else void ai?.disposeAll();
 });
 
-app.on('before-quit', () => core?.dispose());
+let closing = false;
+app.on('before-quit', event => {
+  if (closing) return;
+  event.preventDefault();
+  closing = true;
+  const save = mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCrashed() ? flushEditor() : Promise.resolve();
+  save.then(async()=>{await ai?.disposeAll();core?.dispose();app.quit()}).catch(err=>{
+    closing=false; if(mainWindow && !mainWindow.isDestroyed())void dialog.showMessageBox(mainWindow,{type:'warning',message:err.message});
+  });
+});

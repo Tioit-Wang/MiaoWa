@@ -16,7 +16,8 @@ Electron 主进程
   src/main/settings.js   settings.json + secrets.json（Key 不进设置文件）
   src/main/net.js        代理：走 Electron session，带探活与超时
   src/main/ai/provider.js  provider 配置 → pi-ai 的 Models 集合
-  src/main/ai/tools.js     17 个小说工具（章节 / 角色 / 设定 CRUD）
+  src/main/ai/tools.js     作品 / 章节 / 角色 / 设定工具（绑定当前会话的书）
+  src/main/ai/extensions.js  本地 skills 与用户启用的 MCP 服务
   src/main/ai/service.js   pi-agent-core 的 Agent，事件推给渲染层
         │  stdin/stdout 逐行 JSON
         ▼
@@ -36,6 +37,7 @@ Rust 核心  crates/miaowa-core
 pnpm install
 pnpm run build:core     # 编译 Rust 核心
 pnpm start              # 启动
+pnpm test               # 使用本机测试端点验证 Agent、工具和持久化
 pnpm run smoke          # 自检：读回真实状态后自动退出
 ```
 
@@ -52,11 +54,12 @@ pnpm run dist           # → release/MiaoWa-Setup-*.exe 与 MiaoWa-*-x64.zip
 
 完整字段、枚举与不变量见 **[docs/DATA-MODEL.md](docs/DATA-MODEL.md)**。
 一句话概括：一个 JSON 文件 = 一本完整的书，正文是 HTML 片段。
+保留文件而非迁移 SQLite：目前读写、备份、快照和回收都是以整本书为单位；没有跨书联表查询需求。MCP 与 skills 是低频编辑的用户配置，和书稿分开，换书或切换便携书库不会丢失。
 
 ```
 %APPDATA%\MiaoWa\
-  settings.json          主题 / 语言 / 模型配置（不含 Key）
-  secrets.json           API Key，按服务商分开存
+  settings.json          外观、模型、skills 目录和 MCP 服务定义
+  secrets.json           模型 API Key（按服务商和来源隔离，本地文件，不是加密保险库）
   workspace\
     books\<id>.json      整本书：chapters + roles + lore
     snapshots\<id>\*.json
@@ -97,15 +100,39 @@ node scripts/seed-demo.mjs --force    # 种一本《长夜渡》（5 章 / 3 角
 + `pi-agent-core`），接法与 PI-Desktop 一致：把一行 provider 配置组装成
 `Models` 集合，再交给 Agent。
 
+每次发送对应一轮：用户消息保留已发送的章节、角色与设定标签；工具及其后的回答都在同一轮展示。成功工具只显示名称、耗时和状态，失败项可展开错误。系统提示词不包含正文、书名或编辑器快照；绑定作品的新会话在第一次请求中指定 `novel_outline` 读取详情，之后按引用 ID 获取需要的内容。
+
 **工具清单**（主进程，直接读写当前书）：
 
 | 类 | 工具 |
 | --- | --- |
+| 书架/作品 | `library_list` `library_create` `library_update` `library_delete` |
 | 目录/章节 | `novel_outline` `chapter_read` `chapter_read_many` `chapter_write` `chapter_append` `chapter_create` `chapter_update` `chapter_delete` |
 | 角色 | `role_list` `role_read` `role_create` `role_update` `role_state_add` `role_delete` |
-| 设定 | `lore_list` `lore_create` `lore_update` `lore_delete` |
+| 设定 | `lore_list` `lore_read` `lore_create` `lore_update` `lore_delete` |
 
-没做的（明确不做）：工具调用审批、权限弹层、子代理、多模型路由。
+书、章节、角色和设定的删除需要用户在桌面确认。没有内置通用文件、终端或子代理工具。
+
+### MCP 与 skills
+
+**全局设置**管理模型、网络、MCP 与额外发现目录。**编辑器右上角 → 本书**列出数据目录 `skills/` 和这些额外目录中的技能，按作品单独启用，默认全关。输入框键入 `/`，在当前光标处插入已启用技能；键入 `@` 或从左侧拖入可就地引用角色、设定、章节。发送后保留顺序。
+
+内置 `create-skill` 遵循标准 SKILL.md（YAML name / description、使用场景、步骤和验收示例）；启用后提供受限的 `skill_create`，只能在本地技能目录新建 Markdown，不覆盖、不执行脚本。创建的新技能仍需作者为当前作品勾选。
+
+MCP 配置填**服务名到配置的映射**，例如：
+
+```json
+{
+  "notes": { "command": "node", "args": ["D:/writing/notes-server.mjs"] },
+  "reference": { "enabled": false, "url": "https://example.org/mcp", "headers": { "Authorization": "Bearer ${REFERENCE_TOKEN}" } }
+}
+```
+
+stdio 命令以当前用户身份运行，只启用自己信任的服务。HTTP 使用 Streamable HTTP；敏感参数请引用环境变量。更改本书技能清单后，新会话使用新权限。
+
+### 自动保存与章节历史
+
+正文停顿后自动保存；Agent 写入前会等待当前编辑器确认保存成功。右上角 **历史** 可查看当前章节的完整版本。自动保存只对新增或改动的章节留版；Ctrl+S 显式保存当前章也会留版。角色和设定没有章节版本。悬停底部编辑速度可看本书累计编辑时长；停止输入 30 秒后暂停，再次输入恢复。
 
 踩过的两个坑，写在 `provider.js` 注释里，免得下次再踩：
 
@@ -119,8 +146,10 @@ node scripts/seed-demo.mjs --force    # 种一本《长夜渡》（5 章 / 3 角
 
 - **外观**：明亮 / 米黄 / 暗色 / 跟随系统，强调色、字号、行距，改动即时预览、取消即回滚。
 - **语言**：简体中文 / English，缺失的键回退中文。
-- **模型**：服务商预设（DeepSeek / OpenAI / Anthropic / 自定义）、Base URL、
-  模型 ID、发散度、单次上限、思考档位、**测试连接**（真发一条最短请求）。
+- **模型**：填写接口根地址、API Key 和协议（OpenAI Chat Completions、OpenAI Responses 或 Anthropic Messages）。自动获取服务商模型列表，也可手动刷新或直接填模型 ID；“测试连接”会发一条实际请求。
+- **多模型**：服务商的连接配置和已选模型清单分开保存。可以添加多个同类服务，在同一服务下添加多款模型并设置别名。输入框仅列出启用服务的已选模型；按服务商和模型 ID 切换，下一轮生效、保留历史。
+- **自动模型参数**：按字段优先采用网关报告的上下文/最大输出；缺失时依次使用 models.dev 精确模型记录、内置 pi-sdk 目录、标明来源的默认值。目录参考不保证中转网关开放同等额度。模型目录请求不带凭据，本地 `model-metadata.json` 缓存不含 API Key。单次输出预算独立设置，不等于模型最大输出。
+- **AIMOM 示例**：自定义 → `https://platform.aimom.net/v1` → Chat Completions → `gpt-6.1-terra`；思考档“关”对应此模型的 `reasoning_effort: none`。
 - **网络**：跟随系统 / 直连 / 手动代理（http、socks5），**测试代理**真发请求。
 - **关于**：版本、运行时、数据目录、仓库地址。
 
@@ -163,7 +192,7 @@ CI（`.github/workflows/ci.yml`）在每次推 main 跑：Rust 核心的协议�
 
 ## 还没做
 
-- AI 只验证到「链路通、错误可读」，没有真实模型 Key 的端到端跑通记录
+- 远端模型能否访问，取决于本机网络、所选协议、服务商账户和模型权限；本地回归测试不依赖远端服务。
 - 快照已有核心命令，界面还没入口
 - 章节拖拽重排、卷增删、导出（md/docx/txt）、回收站 UI
 - 自动更新（electron-updater）、macOS / Linux 打包（各自需要对应 sidecar）

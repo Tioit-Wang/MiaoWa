@@ -17,7 +17,11 @@ files:
   - package.json
   - '!**/*.map'
   - '!**/{test,tests,__tests__,example,examples}/**'
+  # 默认排掉所有 Markdown，但内置技能必须进包：项目技能库首次初始化要从这里
+  # 预装 create-skill 的 SKILL.md（src/main/ai/project-skills.js 的 BUILTIN_SKILL_FILE）。
+  # 例外必须写在这条排除之后：minimatchAll 按顺序匹配，先命中排除、再由后一条重新纳入。
   - '!**/*.{md,markdown}'
+  - 'src/main/skills/**/*.md'
 
 # 只有 Windows 一条正式产线；macOS / Linux 留待后续补齐各自的 sidecar
 win:

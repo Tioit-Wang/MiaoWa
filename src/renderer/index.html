@@ -2,11 +2,12 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; object-src 'none'; frame-src 'none'; base-uri 'none';">
 <title>妙蛙写作</title>
 <link rel="stylesheet" href="./styles.css">
 <link rel="stylesheet" href="./settings.css">
 <link rel="stylesheet" href="./ai-panel.css">
+<link rel="stylesheet" href="./model-picker.css">
 </head>
 <body>
 
@@ -162,6 +163,8 @@
 
             <div class="right">
               <div class="pill icon-pill">
+                <button type="button" class="pill-btn" id="btn-chapter-history" aria-label="章节版本历史" title="章节版本历史">历史</button>
+                <button type="button" class="pill-btn" id="btn-project-settings" aria-label="本书设置" title="本书设置：启用技能">本书</button>
                 <button class="pill-btn" id="btn-review" title="AI 审核">
                   <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3">
                     <path d="M2.5 7.2 5.4 10l6-6.4"/>
@@ -198,7 +201,7 @@
           <div class="ed-foot">
             <span class="item">字数 <b id="foot-chars">0</b></span>
             <span class="divider"></span>
-            <span class="item">
+            <span class="item" id="speed-meter" tabindex="0" title="累计编辑时长：0 秒">
               编辑速度 <b id="foot-speed">0</b> 字/分
               <span class="speed-bar" id="speed-bar"></span>
             </span>
@@ -221,243 +224,18 @@
 
           <div class="ai-head">
             <span class="t">AI 编辑器</span>
-            <span class="badge">在线</span>
-            <span class="sp" id="ai-mode">续写</span>
           </div>
 
-          <!-- 会话 tabs：新建就是加号 -->
-          <div class="session-tabs">
-            <div class="tab-strip" id="tab-strip" role="tablist" aria-label="会话">
-              <button class="session-tab is-active" role="tab" aria-selected="true" data-tab-id="s1">
-                <span class="tt">第三章开头 · 味道入口</span>
-                <span class="dirty" title="有未读"></span>
-                <span class="x" title="关闭">×</span>
-              </button>
-              <button class="session-tab" role="tab" aria-selected="false" data-tab-id="s2">
-                <span class="tt">第二章定稿 · 井与鞋</span>
-                <span class="x" title="关闭">×</span>
-              </button>
-              <button class="session-tab" role="tab" aria-selected="false" data-tab-id="s3">
-                <span class="tt">设定梳理 · 老渡头</span>
-                <span class="x" title="关闭">×</span>
-              </button>
-            </div>
+          <div class="ai-tabs" id="ai-tabs" aria-label="会话"></div>
 
-            <button class="tab-more" id="tab-more" title="全部会话" aria-haspopup="menu" aria-expanded="false">
-              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4">
-                <path d="M3 4.6 6 7.4l3-2.8"/>
-              </svg>
-            </button>
-            <button class="tab-add" id="tab-add" title="新建会话">
-              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
-                <path d="M8 3.4v9.2M3.4 8h9.2"/>
-              </svg>
-            </button>
-            <div class="tab-menu" id="tab-menu" role="menu"></div>
-          </div>
-
-          <div class="thread" id="thread">
-
-            <div class="msg ai">
-              <div class="role">AI</div>
-              <div class="body">
-                第二章读完了。第三章开头我建议从「味道」切进去，别再写雨。
-              </div>
-            </div>
-
-            <div class="msg user">
-              <div class="role">你</div>
-              <div class="body">按第二章的节奏写第三章开头，别解释设定。</div>
-            </div>
-
-            <!-- ── 工具调用分组（折叠态） ── -->
-            <div class="process-activity-group" id="grp-1">
-              <button class="tool-activity-header" aria-expanded="false">
-                <span class="tool-activity-icon" aria-hidden>
-                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2">
-                    <path d="M7 1.6 8.4 5.6 12.4 7 8.4 8.4 7 12.4 5.6 8.4 1.6 7l4-1.4z"/>
-                  </svg>
-                </span>
-                <span class="tool-activity-label">读取文件并编辑文件</span>
-                <span class="turn-sep" aria-hidden>·</span>
-                <span class="tool-activity-count tool-activity-ops">4 次操作</span>
-                <span class="tool-activity-caret" aria-hidden>
-                  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3">
-                    <path d="M4.4 2.6 8 6l-3.6 3.4"/>
-                  </svg>
-                </span>
-              </button>
-
-              <div class="process-activity-body" hidden>
-
-                <!-- 思考块 -->
-                <div class="tool-row thinking">
-                  <button class="tool-row-header" aria-expanded="false">
-                    <span class="tool-row-icon" aria-hidden>
-                      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2">
-                        <path d="M7 1.6 8.4 5.6 12.4 7 8.4 8.4 7 12.4 5.6 8.4 1.6 7l4-1.4z"/>
-                      </svg>
-                    </span>
-                    <span class="tool-row-name">
-                      <span class="text-shimmer" data-active="false">
-                        <span class="text-shimmer-base" aria-hidden="true">思考</span>
-                        <span class="text-shimmer-peak" aria-hidden="true">思考</span>
-                      </span>
-                    </span>
-                    <span class="tool-row-summary">1.4s</span>
-                    <span class="tool-row-caret" aria-hidden>
-                      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3">
-                        <path d="M4.4 2.6 8 6l-3.6 3.4"/>
-                      </svg>
-                    </span>
-                  </button>
-                  <div class="tool-row-body" hidden>
-                    <div class="thinking-prose">
-                      第二章的节奏是三短一长，靠物件推进。第三章不能再用天气开场，
-                      要换一个感官入口——井水变咸之后，全镇最先坏掉的是味觉。
-                    </div>
-                  </div>
-                </div>
-
-                <!-- 读取 -->
-                <div class="tool-row">
-                  <button class="tool-row-header" aria-expanded="false">
-                    <span class="tool-row-icon" aria-hidden>
-                      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2">
-                        <rect x="3.2" y="1.8" width="7.6" height="10.4" rx="1.2"/>
-                        <path d="M5.2 4.8h3.6M5.2 7.2h3.6"/>
-                      </svg>
-                    </span>
-                    <span class="tool-row-name">读取</span>
-                    <span class="tool-row-summary">02 井底的第三个人.md</span>
-                    <span class="tool-row-state is-done"><span class="tool-row-state-dot" aria-hidden></span></span>
-                    <span class="tool-row-caret" aria-hidden>
-                      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3">
-                        <path d="M4.4 2.6 8 6l-3.6 3.4"/>
-                      </svg>
-                    </span>
-                  </button>
-                  <div class="tool-row-body" hidden>
-                    <div class="code-block">天亮时雨停了，镇子像被人从水里捞出来，挂在檐下滴水。
-
-沈砚是被吵醒的。巷口围了人，说西头的井一夜之间变了味，
-咸得能腌菜。他不信，跑去尝了一口，舌头下面是海。</div>
-                  </div>
-                </div>
-
-                <!-- 读取（第二章） -->
-                <div class="tool-row">
-                  <button class="tool-row-header" aria-expanded="false">
-                    <span class="tool-row-icon" aria-hidden>
-                      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2">
-                        <rect x="3.2" y="1.8" width="7.6" height="10.4" rx="1.2"/>
-                        <path d="M5.2 4.8h3.6M5.2 7.2h3.6"/>
-                      </svg>
-                    </span>
-                    <span class="tool-row-name">读取</span>
-                    <span class="tool-row-summary">01 雨夜来客.md</span>
-                    <span class="tool-row-state is-done"><span class="tool-row-state-dot" aria-hidden></span></span>
-                    <span class="tool-row-caret" aria-hidden>
-                      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3">
-                        <path d="M4.4 2.6 8 6l-3.6 3.4"/>
-                      </svg>
-                    </span>
-                  </button>
-                  <div class="tool-row-body" hidden>
-                    <div class="code-block">雨下到第三天，镇上的狗都不叫了。
-
-沈砚是子时听见敲门声的。三下，不快不慢……</div>
-                  </div>
-                </div>
-
-                <!-- 编辑（diff） -->
-                <div class="tool-row">
-                  <button class="tool-row-header" aria-expanded="false">
-                    <span class="tool-row-icon" aria-hidden>
-                      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2">
-                        <path d="M2.6 11.4l.6-2.6 6-6 2 2-6 6z"/>
-                        <path d="M8 4l2 2"/>
-                      </svg>
-                    </span>
-                    <span class="tool-row-name">编辑</span>
-                    <span class="tool-row-summary">03 灯下不语.md  +2 −1</span>
-                    <span class="tool-row-state is-done"><span class="tool-row-state-dot" aria-hidden></span></span>
-                    <span class="tool-row-caret" aria-hidden>
-                      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3">
-                        <path d="M4.4 2.6 8 6l-3.6 3.4"/>
-                      </svg>
-                    </span>
-                  </button>
-                  <div class="tool-row-body" hidden>
-                    <div class="diff">
-                      <div class="diff-line ctx"><span class="ln">12</span><span> 那一夜没人敢点灯。整条巷子黑着，只有沈砚家还亮着。</span></div>
-                      <div class="diff-line del"><span class="ln">13</span><span>- 他找不到灯罩，索性把灯放在窗台上。</span></div>
-                      <div class="diff-line add"><span class="ln">13</span><span>+ 他把灯搁在窗台，灯芯朝外——好让过路的人看见。</span></div>
-                      <div class="diff-line add"><span class="ln">14</span><span>+ 灯罩始终没找到。</span></div>
-                    </div>
-                  </div>
-                </div>
-
-              </div>
-            </div>
-
-            <!-- ── 单条工具（批量读取，运行中） ── -->
-            <div class="tool-row" id="row-batch">
-              <button class="tool-row-header" aria-expanded="false">
-                <span class="tool-row-icon" aria-hidden>
-                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2">
-                    <rect x="4.4" y="1.9" width="7" height="9" rx="1.1"/>
-                    <path d="M2.7 4.3v7.1a1 1 0 0 0 1 1h5.6"/>
-                  </svg>
-                </span>
-                <span class="tool-row-name">批量读取</span>
-                <span class="tool-row-summary">3 个文件 · 6,840 行</span>
-                <span class="tool-row-state is-running" id="batch-state">
-                  <span class="tool-row-state-dot" aria-hidden></span>
-                </span>
-                <span class="tool-row-caret" aria-hidden>
-                  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3">
-                    <path d="M4.4 2.6 8 6l-3.6 3.4"/>
-                  </svg>
-                </span>
-              </button>
-              <div class="tool-row-body" hidden>
-                <div class="file-list">
-                  <div class="fi"><span>01 雨夜来客.md</span><span class="ln">3,420 行</span></div>
-                  <div class="fi"><span>02 井底的第三个人.md</span><span class="ln">4,110 行</span></div>
-                  <div class="fi"><span>人物卡 · 沈砚.md</span><span class="ln">128 行</span></div>
-                </div>
-              </div>
-            </div>
-
-            <div class="msg ai" style="margin-top:10px">
-              <div class="role">AI</div>
-              <div class="body">
-                第三章从「咸」开始写，第一句不给解释。下面这版先不落盘，你看着改。
-              </div>
-            </div>
-
-            <div class="sug" id="sug-1">
-              <div class="sug-head">建议稿 · 尚未写入正文</div>
-              <div class="sug-body">
-                <p>那天早上，全镇的人都尝到了海。</p>
-                <p>沈砚蹲在井沿，把手伸进去，又抽回来。指尖上挂着一层白霜似的盐粒，风一吹，化了。</p>
-              </div>
-              <div class="sug-foot">
-                <button class="ok">采纳并插入</button>
-                <button class="no">丢弃</button>
-              </div>
-            </div>
-
-          </div>
+          <!-- ── 会话消息区：由 ai-panel.js 动态填充 ── -->
+          <div class="ai-messages" id="ai-messages"></div>
 
           <!-- ── 输入框 ── -->
           <div class="composer">
             <div class="composer-shell" id="composer-shell">
               <div class="composer-input-wrap">
-                <div class="draft-chips" id="draft-chips"></div>
-                <textarea class="composer-input" id="ask" rows="1"
-                  placeholder="描述你想要的改动，@ 引用设定，/ 使用命令"></textarea>
+                <div class="composer-input" id="ask" contenteditable="true" role="textbox" aria-multiline="true" aria-label="给 AI 的消息" aria-controls="ac-panel" data-placeholder="描述你想要的改动，@ 引用资料，/ 使用技能"></div>
                 <div class="ac-panel" id="ac-panel"></div>
               </div>
 
@@ -469,53 +247,19 @@
                     </svg>
                   </button>
 
-                  <button class="chip-btn" id="btn-perm" aria-haspopup="menu" aria-expanded="false">
-                    <span id="perm-label">每次询问</span>
+                  <!-- 模型 / 思考档位选择器：点开是临时气泡，内容由 model-picker.js 渲染 -->
+                  <button class="chip-btn model-chip" id="btn-model" aria-haspopup="menu" aria-expanded="false"
+                          title="选择模型与思考档位">
+                    <span class="model-chip-name" id="model-chip-name">模型</span>
                     <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4">
                       <path d="M3 4.6 6 7.4l3-2.8"/>
                     </svg>
                   </button>
-                  <div class="menu from-left" id="perm-menu" role="menu">
-                    <div class="menu-label">权限模式</div>
-                    <button class="menu-item" data-perm="每次询问">每次询问<span class="check">✓</span></button>
-                    <button class="menu-item" data-perm="允许编辑">允许编辑</button>
-                    <button class="menu-item" data-perm="全自动">全自动</button>
-                  </div>
+                  <div class="model-menu" id="model-menu" role="menu" hidden></div>
+
                 </div>
 
                 <div class="composer-right">
-                  <button class="ctx-trigger" id="ctx-trigger" aria-haspopup="dialog" aria-expanded="false">
-                    <svg class="ctx-ring" viewBox="0 0 24 24" aria-hidden="true">
-                      <circle class="track" cx="12" cy="12" r="9"></circle>
-                      <circle class="progress" id="ctx-progress" cx="12" cy="12" r="9"
-                        stroke-dasharray="56.55" stroke-dashoffset="32.8"></circle>
-                    </svg>
-                    <span class="ctx-value" id="ctx-value">42%</span>
-                  </button>
-                  <div class="ctx-pop" id="ctx-pop" role="dialog">
-                    <h4>已用 42% 上下文</h4>
-                    <div class="sub">200,000 tokens · 剩余 116k</div>
-                    <div class="ctx-bar"><i style="width:42%"></i></div>
-                    <div class="ctx-row"><span>本章全文</span><span>8,420</span></div>
-                    <div class="ctx-row"><span>人物 · 沈砚 / 老渡头</span><span>1,180</span></div>
-                    <div class="ctx-row"><span>卷一梗概</span><span>620</span></div>
-                    <div class="ctx-row"><span>工具返回</span><span>24,600</span></div>
-                    <div class="ctx-row"><span>缓存命中</span><span>68%</span></div>
-                  </div>
-
-                  <button class="chip-btn" id="btn-model" aria-haspopup="menu" aria-expanded="false">
-                    <span id="model-label">Astra 6.2 · 高</span>
-                    <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4">
-                      <path d="M3 4.6 6 7.4l3-2.8"/>
-                    </svg>
-                  </button>
-                  <div class="menu from-right" id="model-menu" role="menu">
-                    <div class="menu-label">模型</div>
-                    <button class="menu-item" data-model="Astra 6.2 · 高">Astra 6.2<span class="meta">推理 高</span></button>
-                    <button class="menu-item" data-model="Astra 6.2 · 低">Astra 6.2<span class="meta">推理 低</span></button>
-                    <button class="menu-item" data-model="Terra 6.1 · 中">Terra 6.1<span class="meta">推理 中</span></button>
-                    <button class="menu-item" data-model="Flash 4.1">Flash 4.1<span class="meta">快</span></button>
-                  </div>
 
                   <button class="send-btn" id="btn-send" title="发送" disabled>
                     <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5">
@@ -537,11 +281,14 @@
 <div class="focus-hint">Ctrl+\ 退出专注</div>
 <div class="toast" id="toast"></div>
 
-<!-- 经典脚本按依赖顺序加载：app.js 先起，随后是 i18n / 设置 / 引导 / AI -->
-<script src="./app.js"></script>
 <script src="./i18n.js"></script>
+<script src="./model-profiles-ui.js"></script>
 <script src="./settings.js"></script>
 <script src="./onboarding.js"></script>
 <script src="./ai-panel.js"></script>
+<script src="./model-picker.js"></script>
+<script src="./inline-composer.js"></script>
+<script src="./editor-tools.js"></script>
+<script src="./app.js"></script>
 </body>
 </html>

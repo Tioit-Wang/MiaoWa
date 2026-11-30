@@ -5,8 +5,10 @@
    ============================================================ */
 import { createModels, createProvider } from '@earendil-works/pi-ai';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
+import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
 import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy';
 import { PROVIDER_PRESETS, envApiKey } from '../settings.js';
+import { resolveMetadata } from './model-metadata.js';
 
 /** 没有联网能力时也要能算出成本/上下文，给一套保守默认 */
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -15,8 +17,16 @@ export function presetFor(providerId) {
   return PROVIDER_PRESETS[providerId] || PROVIDER_PRESETS.deepseek;
 }
 
-function apiFor(providerId) {
-  return presetFor(providerId).api === 'anthropic-messages'
+/** 线协议：优先用设置里的 apiStyle（用户可对自定义网关指定），否则退回预设 */
+function styleFor(settings) {
+  const explicit = settings?.model?.apiStyle;
+  if (['openai-completions', 'openai-responses', 'anthropic-messages'].includes(explicit)) return explicit;
+  return presetFor(settings?.model?.providerId).api;
+}
+
+function apiFor(apiStyle) {
+  if (apiStyle === 'openai-responses') return { api: apiStyle, streams: openAIResponsesApi };
+  return apiStyle === 'anthropic-messages'
     ? { api: 'anthropic-messages', streams: () => anthropicMessagesApi() }
     : { api: 'openai-completions', streams: () => openAICompletionsApi() };
 }
@@ -29,28 +39,29 @@ function apiFor(providerId) {
 function buildModel(settings) {
   const { providerId, modelId, baseUrl } = settings.model;
   const preset = presetFor(providerId);
-  const { api } = apiFor(providerId);
-  const known = preset.models.find((m) => m.id === modelId);
-  const fallback = preset.models[0] || { contextWindow: 128000, maxTokens: 8192, reasoning: false };
-  const meta = known || { ...fallback, name: modelId || fallback.name };
+  const { api } = apiFor(styleFor(settings));
+  if (!modelId?.trim()) throw new Error('请填写模型 ID 或从服务商列表中选择。');
+  if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) throw new Error('请填写有效的模型接口地址（Base URL）。');
+  const meta = settings.modelMetadata || resolveMetadata({ modelId }, providerId);
 
   return {
-    id: modelId || preset.modelId || fallback.name,
-    name: meta.name || modelId,
+    id: modelId,
+    name: meta.displayName || meta.name || modelId,
     api,
-    provider: providerId,
+    provider: settings.model.profileId || providerId,
     baseUrl: baseUrl || preset.baseUrl,
     reasoning: !!meta.reasoning,
+    thinkingLevelMap: meta.thinkingLevelMap,
     input: ['text'],
     cost: ZERO_COST,
     contextWindow: meta.contextWindow || 128000,
-    maxTokens: Math.min(settings.model.maxTokens || 4096, meta.maxTokens || 8192),
+    maxTokens: meta.maxTokens,
   };
 }
 
 /** 当前设置对应的 provider 是否可用（有 key） */
 export function resolveApiKey(settings) {
-  return settings.model.apiKey || envApiKey(settings.model.providerId);
+  return settings.model.apiKey || envApiKey(settings.model.providerId, settings.model.baseUrl);
 }
 
 /**
@@ -65,9 +76,9 @@ export function resolveApiKey(settings) {
  *    因为 pi-ai 用 model.provider 去 providers 表里查。
  */
 export function createModelRegistry(settings, apiKey) {
-  const providerId = settings.model.providerId || 'deepseek';
-  const preset = presetFor(providerId);
-  const { api, streams } = apiFor(providerId);
+  const providerId = settings.model.profileId || settings.model.providerId || 'deepseek';
+  const preset = presetFor(settings.model.providerId);
+  const { api, streams } = apiFor(styleFor(settings));
   const model = buildModel(settings);
   let currentKey = apiKey;
 
@@ -105,7 +116,7 @@ export function createModelRegistry(settings, apiKey) {
 }
 
 /** 给 ai:test 用的轻量探活：发一条最短消息，只看事件类型 */
-export async function testConnection(settings, apiKey, { timeoutMs = 25000 } = {}) {
+export async function testConnection(settings, apiKey, { timeoutMs = 25000, fetchImpl } = {}) {
   if (!apiKey) return { ok: false, error: '未配置 API Key' };
   let ctx;
   try {
@@ -120,7 +131,7 @@ export async function testConnection(settings, apiKey, { timeoutMs = 25000 } = {
     const stream = models.streamSimple(
       model,
       { messages: [{ role: 'user', content: 'ping' }] },
-      { apiKey, maxTokens: 16, signal: controller.signal }
+      { apiKey, maxTokens: 64, signal: controller.signal, fetch: fetchImpl }
     );
     let sawText = false;
     let errorText = '';
@@ -142,6 +153,7 @@ export async function testConnection(settings, apiKey, { timeoutMs = 25000 } = {
     const msg = err?.name === 'AbortError' ? '连接超时' : err?.message || String(err);
     return { ok: false, error: humanizeError(msg) };
   } finally {
+    controller.abort();
     clearTimeout(timer);
   }
 }

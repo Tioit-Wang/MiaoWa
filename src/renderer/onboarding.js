@@ -83,12 +83,15 @@
       return;
     }
 
-    working = MWS ? JSON.parse(JSON.stringify(MWS.DEFAULTS)) : {};
+    // 以设置面板已经整理过的快照为底：providers / activeModel 都在里面
+    working = MWS && MWS.getSaved ? MWS.getSaved() : JSON.parse(JSON.stringify(MWS ? MWS.DEFAULTS : {}));
     Object.assign(working, saved || {});
-    if (saved && saved.model) working.model = { ...working.model, ...saved.model };
     if (saved && saved.network) working.network = { ...working.network, ...saved.network };
     // 引导里不预填已存在的 apiKey 明文（本来也拿不到），只保留 apiKeySet 标志
-    working.model.apiKey = '';
+    working.model = { ...(working.model || {}), apiKey: '' };
+    if (Array.isArray(working.providers)) {
+      working.providers = working.providers.map((p) => ({ ...p, apiKey: '' }));
+    }
 
     step = 0;
     opener = document.activeElement;
@@ -149,8 +152,20 @@
     }
   }
 
+  function closeDialog() {
+    if (backdrop) {
+      backdrop.remove();
+      backdrop = null;
+    }
+  }
+
   async function finish(skipped) {
     document.removeEventListener('keydown', onKeydown, true);
+    const net = working.network || {};
+    const memset = window.MW_MODEL_PROFILES;
+    const built = memset
+      ? memset.buildModelPayload(working)
+      : { providers: working.providers || [], activeModel: working.activeModel || null, model: working.model || {} };
     const payload = {
       onboardingDone: true,
       theme: working.theme,
@@ -158,23 +173,29 @@
       fontSize: working.fontSize,
       lineHeight: working.lineHeight,
       locale: working.locale,
-      model: {
-        providerId: working.model.providerId,
-        baseUrl: working.model.baseUrl,
-        modelId: working.model.modelId,
-        temperature: working.model.temperature,
-        maxTokens: working.model.maxTokens,
-        thinkingLevel: working.model.thinkingLevel,
-      },
-      network: { mode: working.network.mode, proxyUrl: working.network.proxyUrl },
+      providers: built.providers,
+      activeModel: built.activeModel,
+      model: built.model,
+      network: { mode: net.mode, proxyUrl: net.proxyUrl },
     };
-    // 只有真的填了 key 才提交，跳过时不写空串覆盖已有 key
-    if (working.model.apiKey) payload.model.apiKey = working.model.apiKey;
+    // 扩展配置原样带上（结构由主进程再校验一遍）
+    if (Array.isArray(working.skills)) payload.skills = working.skills;
+    if (working.mcpServers && typeof working.mcpServers === 'object') payload.mcpServers = working.mcpServers;
 
-    if (backdrop) {
-      backdrop.remove();
-      backdrop = null;
-    }
+    const fail = (err) => {
+      // 保存失败要让人看见：弹窗留着，把原因写在底部提示里
+      const msg = '引导设置保存失败：' + (err?.message || err);
+      const note = backdrop ? HQ('.ob-note', backdrop) : null;
+      if (note) {
+        note.textContent = msg;
+        note.classList.add('is-error');
+      } else {
+        window.MW_TOAST?.(msg);
+      }
+      console.error('[onboarding]', err);
+      // 仍然允许用户关掉弹窗，别把人困住
+      document.addEventListener('keydown', onKeydown, true);
+    };
 
     try {
       const saved = await api.settings.set(payload);
@@ -184,8 +205,11 @@
       window.MW_APPLY_SETTINGS?.(saved);
       if (skipped) window.MW_TOAST?.('已跳过引导，随时可在设置里调整');
     } catch (err) {
-      window.MW_TOAST?.('引导设置保存失败：' + (err?.message || err));
+      fail(err);
+      return;
     }
+
+    closeDialog();
 
     if (opener && opener.focus) {
       try {

@@ -24,6 +24,11 @@ contextBridge.exposeInMainWorld('miaowa', {
     presets: () => ipcRenderer.invoke('settings:presets'),
   },
 
+  projectSkills: {
+    list: (bookId) => ipcRenderer.invoke('project-skills:list', {bookId}),
+    set: (bookId,names) => ipcRenderer.invoke('project-skills:set', {bookId,names}),
+  },
+
   /* AI */
   ai: {
     test: (settings) => ipcRenderer.invoke('ai:test', { settings }),
@@ -35,6 +40,9 @@ contextBridge.exposeInMainWorld('miaowa', {
     send: (payload) => ipcRenderer.invoke('ai:send', payload),
     abort: (sessionId) => ipcRenderer.invoke('ai:abort', { sessionId }),
     catalog: () => ipcRenderer.invoke('ai:catalog'),
+    /** 主动拉取服务商的模型列表（优先命中 10 分钟缓存） */
+    listModels: (settings, opts) =>
+      ipcRenderer.invoke('ai:models:list', { settings, force: !!(opts && opts.force) }),
     /** 订阅流式事件；返回取消订阅函数 */
     onEvent: (fn) => {
       const handler = (_e, payload) => fn(payload);

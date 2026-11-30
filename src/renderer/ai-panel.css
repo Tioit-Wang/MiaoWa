@@ -62,53 +62,9 @@
   color: var(--ink-4, #a9a294);
 }
 
-/* ---------- 消息容器 ---------- */
-.ai-messages {
-  flex: 1;
-  min-height: 0;
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-.ai-pane {
-  display: none;
-  flex-direction: column;
-  flex: 1;
-  min-height: 0;
-  overflow: hidden;
-}
-.ai-pane.is-active {
-  display: flex;
-}
-.ai-body {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 14px 16px 4px;
-}
-.ai-body::-webkit-scrollbar {
-  width: 10px;
-}
-.ai-body::-webkit-scrollbar-thumb {
-  background: var(--line-2, #dfe1e4);
-  border-radius: 99px;
-  border: 3px solid transparent;
-  background-clip: content-box;
-}
-.ai-empty {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  text-align: center;
-  font-size: 12px;
-  line-height: 1.7;
-  color: var(--ink-4, #a9a294);
-  pointer-events: none;
-}
+/* ---------- 消息容器 ----------
+   高度链与滚动在 styles.css 里定义（.ai-messages / .ai-pane / .ai-body），
+   这里只保留会话 tabs 与工具行，避免两处重复定义打架。 */
 
 /* ---------- 工具行（对齐 PI-Desktop 的 tools 语言） ---------- */
 .ai-tools {
@@ -277,3 +233,10 @@ html[data-theme='dark'] .ai-error {
     opacity: 1;
   }
 }
+.chat-turn {padding-block:8px 14px;}.chat-turn + .chat-turn {border-top:1px solid var(--line);padding-top:20px;}
+.chat-turn .sent-ref {display:inline;padding:1px 4px;margin:0 1px;color:var(--accent);background:var(--accent-soft);border-radius:4px;overflow-wrap:anywhere;}
+.turn-tools {margin:8px 0 10px;border-block:1px solid var(--line);font:12px/1.5 var(--sans);}
+.tool-line {display:grid;grid-template-columns:16px minmax(0,1fr) auto auto;gap:7px;align-items:center;padding:6px 2px;list-style:none;}
+.tool-line::-webkit-details-marker {display:none}.tool-event + .tool-event {border-top:1px solid var(--line);}.tool-icon{display:flex;color:var(--ink-3)}.tool-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}.tool-elapsed{font-variant-numeric:tabular-nums;color:var(--ink-3)}.tool-status{color:var(--ink-3);font-size:11px;}.tool-event[data-state=success] .tool-status{color:#36805a}.tool-event[data-state=error] .tool-status{color:#b34b3d}.tool-event summary{cursor:pointer;}.tool-error{white-space:pre-wrap;overflow-wrap:anywhere;max-height:12em;overflow:auto;user-select:text;}
+.reply-loading{display:flex;align-items:center;gap:6px;color:var(--ink-3);font:12px/1.6 var(--sans);margin-block:6px;}.reply-loading[hidden]{display:none}.reply-loading::before{content:'';width:10px;height:10px;border:1.5px solid var(--line-2);border-top-color:var(--accent);border-radius:50%;animation:mw-reply-spin .85s linear infinite;}
+@keyframes mw-reply-spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.reply-loading::before{animation:none}}

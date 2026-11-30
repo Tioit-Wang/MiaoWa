@@ -6,8 +6,11 @@
 //!
 //! 存储布局（--data-dir 指定）：
 //!   books/<bookId>.json          整本书（章节 + 角色 + 设定）
-//!   snapshots/<bookId>/<ts>.json 手动/自动快照
+//!   snapshots/<bookId>/<ts>.json 手动/自动快照（整本书，旧的兼容路径，保持不动）
+//!   book-versions/<bookId>/<chapterId>/<version>.json 章节完整版本（见 chapter_versions.rs）
 //!   trash/                       软删除
+
+mod chapter_versions;
 
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -89,9 +92,11 @@ fn meta_of(book: &Value) -> Value {
         "genre": book["genre"],
         "color": book["color"],
         "status": book["status"],
+        "summary": book["summary"],
         "place": book["place"],
         "createdAt": book["createdAt"],
         "updatedAt": book["updatedAt"],
+        "rev": book["rev"].as_i64().unwrap_or(0),
         "chapters": chapters.len(),
         "words": words,
         "roles": book["roles"].as_array().map(|a| a.len()).unwrap_or(0),
@@ -113,6 +118,21 @@ fn book_path(data: &Path, id: &str) -> Result<PathBuf, String> {
 fn read_json(path: &Path) -> Result<Value, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("读取失败 {}: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("解析失败 {}: {e}", path.display()))
+}
+
+/// 这本书是否被删过（delete_book 会把它移到 trash/<id>-<ts>.json）。
+/// 用它区分「从没存在过」（种 demo / 外部导入，允许首写）和「被删了」（拒绝写回）。
+fn in_trash(data: &Path, id: &str) -> bool {
+    let prefix = format!("{id}-");
+    if let Ok(rd) = fs::read_dir(data.join("trash")) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(&prefix) && name.ends_with(".json") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn write_atomic(path: &Path, value: &Value) -> Result<(), String> {
@@ -157,6 +177,10 @@ fn norm_book(mut book: Value) -> Value {
     }
     if book["title"].as_str().map(|s| s.trim().is_empty()).unwrap_or(true) {
         book["title"] = json!("未命名");
+    }
+    // rev 是写书的乐观锁版本号；老文件没有就当 0
+    if !book["rev"].is_i64() {
+        book["rev"] = json!(0);
     }
 
     // ---- 章节 ----
@@ -270,6 +294,54 @@ fn norm_book(mut book: Value) -> Value {
     book
 }
 
+/// 从 JSON 里取整数参数（数字字符串也认），缺省或非法时用 `default`。
+fn int_arg(v: &Value, default: i64) -> i64 {
+    if let Some(n) = v.as_i64() {
+        return n;
+    }
+    if let Some(f) = v.as_f64() {
+        return f as i64;
+    }
+    v.as_str()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(default)
+}
+
+/// 章节版本的三段式收口：先算 → 先落版本 → 再落书 → 版本才算数。
+///
+/// 顺序是刻意的。版本先落盘，所以「书写成功了但历史没存」不可能出现；写书失败时
+/// `Pending` 没被 `keep`，析构会把本次新建的版本删掉，所以也不会出现幽灵版本。
+/// 任何一步出错都返回 `Err`，调用方得到的是「这次保存失败」，不会出现
+/// 「正文已经更新却报未写入」或「报成功却没有历史」的中间态。
+fn write_book_with_versions(
+    data: &Path,
+    path: &Path,
+    book: &Value,
+    previous: Option<&Value>,
+    explicit: Option<&str>,
+) -> Result<(), String> {
+    let book_id = book["id"].as_str().unwrap_or("");
+    let targets = if book_id.is_empty() {
+        vec![]
+    } else {
+        chapter_versions::plan(previous, book, explicit)
+    };
+
+    // 没有书 id 或没有要落的版本时，这就是普通的一次写书
+    if targets.is_empty() {
+        return write_atomic(path, book);
+    }
+
+    let (_saved, pending) = chapter_versions::commit(data, book_id, &targets)
+        .map_err(|e| format!("章节版本未保存，本次改动没有写入：{e}"))?;
+    write_atomic(path, book).map_err(|e| {
+        // `pending` 在这里随作用域结束被丢掉 → 本次落的版本自动回滚
+        format!("写入失败（章节版本已回滚）：{e}")
+    })?;
+    pending.keep();
+    Ok(())
+}
+
 fn handle(data: &Path, cmd: &str, args: &Value) -> Result<Value, String> {
     match cmd {
         "ping" => Ok(json!({
@@ -309,17 +381,22 @@ fn handle(data: &Path, cmd: &str, args: &Value) -> Result<Value, String> {
             let title = args["title"].as_str().unwrap_or("未命名作品").to_string();
             let genre = args["genre"].as_str().unwrap_or("未分类").to_string();
             let color = args["color"].as_str().unwrap_or("#2F4356").to_string();
+            let status = match args["status"].as_str() {
+                Some(s @ ("构思中" | "连载中" | "已完成")) => s.to_string(),
+                _ => "构思中".to_string(),
+            };
             let id = new_id("b");
             let ts = now_iso();
-            let book = json!({
-                "id": id,
+            let mut book = json!({
+                "id": id.clone(),
                 "title": title,
                 "genre": genre,
                 "color": color,
-                "status": "构思中",
+                "status": status,
                 "place": "卷一",
                 "createdAt": ts,
                 "updatedAt": ts,
+                "rev": 1,
                 "chapters": [{
                     "id": format!("c{}", now_ms()),
                     "vol": "卷一",
@@ -331,16 +408,60 @@ fn handle(data: &Path, cmd: &str, args: &Value) -> Result<Value, String> {
                 "roles": [],
                 "lore": []
             });
-            write_atomic(&book_path(data, &id)?, &book)?;
+            if let Some(summary) = args["summary"].as_str() {
+                book["summary"] = json!(summary);
+            }
+            let book = norm_book(book);
+            write_book_with_versions(
+                data,
+                &book_path(data, &id)?,
+                &book,
+                None,
+                args["chapterId"].as_str(),
+            )?;
             Ok(book)
         }
 
+        // 写书带乐观锁：
+        //   · 书被删过（trash 里有同 id 的备份）→ 拒绝写回，不让作品复活；
+        //     从没存在过的 id 仍允许首写（种 demo / 外部导入走这条路）；
+        //   · 传了 expectedRev 且与磁盘 rev 不一致 → conflict，让调用方重读重来；
+        //   · 每次成功写入 rev 自增，返回的 meta 带最新 rev 与 updatedAt，
+        //     客户端据此把本地 rev 推进（renderer 无需自己算）。
         "write_book" => {
             let mut book = args["book"].clone();
             let id = book["id"].as_str().ok_or("缺少 book.id")?.to_string();
+            let path = book_path(data, &id)?;
+            // 规整后再比对章节：上一版和这一版用同一把尺子，脏字段不会造假版本
+            let on_disk = if path.exists() {
+                read_json(&path).ok().map(norm_book)
+            } else {
+                None
+            };
+            if on_disk.is_none() && in_trash(data, &id) {
+                return Err(format!("书不存在或已被删除：{id}（拒绝写回已删除的作品）"));
+            }
+            let disk_rev = on_disk
+                .as_ref()
+                .map(|b| b["rev"].as_i64().unwrap_or(0))
+                .unwrap_or(0);
+            if let Some(expected) = args["expectedRev"].as_i64() {
+                if expected != disk_rev {
+                    return Err(format!(
+                        "conflict: 这本书已被别处修改（磁盘 rev={disk_rev}，期望 rev={expected}）"
+                    ));
+                }
+            }
+            let next_rev = std::cmp::max(disk_rev, book["rev"].as_i64().unwrap_or(0)) + 1;
+            book["rev"] = json!(next_rev);
             book["updatedAt"] = json!(now_iso());
+            if book["createdAt"].as_str().map(|s| s.is_empty()).unwrap_or(true) {
+                if let Some(created) = on_disk.as_ref().and_then(|b| b["createdAt"].as_str()) {
+                    book["createdAt"] = json!(created);
+                }
+            }
             let book = norm_book(book);
-            write_atomic(&book_path(data, &id)?, &book)?;
+            write_book_with_versions(data, &path, &book, on_disk.as_ref(), args["chapterId"].as_str())?;
             Ok(meta_of(&book))
         }
 
@@ -349,6 +470,12 @@ fn handle(data: &Path, cmd: &str, args: &Value) -> Result<Value, String> {
             let src = book_path(data, id)?;
             if !src.exists() {
                 return Err("书不存在".into());
+            }
+            if let Some(expected) = args["expectedRev"].as_i64() {
+                let current = read_json(&src)?;
+                if current["rev"].as_i64().unwrap_or(0) != expected {
+                    return Err("conflict: 作品已更改，请重新读取后再删除".into());
+                }
             }
             let trash = data.join("trash");
             fs::create_dir_all(&trash).ok();
@@ -427,6 +554,26 @@ fn handle(data: &Path, cmd: &str, args: &Value) -> Result<Value, String> {
             Ok(json!({ "books": count, "words": words }))
         }
 
+        // 章节完整版本：只读，不动当前正文。翻页从最新往前，`total` 是该章所有版本数。
+        "list_chapter_versions" => {
+            let id = args["id"].as_str().ok_or("缺少 id")?;
+            let chapter_id = args["chapterId"].as_str().ok_or("缺少 chapterId")?;
+            let page = int_arg(&args["page"], 1);
+            let page_size = int_arg(&args["pageSize"], 20);
+            chapter_versions::list(data, id, chapter_id, page, page_size)
+        }
+
+        // 读回某个版本的完整章节（形状与 book.chapters[] 里的一章相同）。
+        "read_chapter_version" => {
+            let id = args["id"].as_str().ok_or("缺少 id")?;
+            let chapter_id = args["chapterId"].as_str().ok_or("缺少 chapterId")?;
+            let version = int_arg(&args["version"], 0);
+            if version < 1 {
+                return Err("缺少或非法的 version".into());
+            }
+            chapter_versions::read(data, id, chapter_id, version as u64)
+        }
+
         other => Err(format!("未知命令: {other}")),
     }
 }
@@ -452,6 +599,7 @@ fn main() {
     fs::create_dir_all(books_dir(&data)).ok();
     fs::create_dir_all(data.join("snapshots")).ok();
     fs::create_dir_all(data.join("trash")).ok();
+    fs::create_dir_all(chapter_versions::root(&data)).ok();
 
     let stdin = io::stdin();
     let mut out = io::stdout();

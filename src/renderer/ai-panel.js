@@ -21,6 +21,7 @@
   let activeId = null;
   let root = null;
   let unsubscribe = null;
+  let bookId = null, creating = false;
 
   const TOOL_ICON = {
     novel_outline: '<path d="M3 2.6h7.4L13 5.2v8.2H3z"/><path d="M10.2 2.6v2.8H13"/>',
@@ -53,208 +54,67 @@
 
   function scrollToEnd(tab) {
     const box = tab.bodyEl;
-    if (box) box.scrollTop = box.scrollHeight;
+    if (!box || !tab.follow || tab.frame || tab.id !== activeId) return;
+    tab.frame = requestAnimationFrame(() => {
+      tab.frame = 0;
+      if (tab.follow && tab.id === activeId) box.scrollTop = box.scrollHeight;
+    });
   }
 
   function ensureTab(id, title) {
     if (tabs.has(id)) return tabs.get(id);
     const tab = { id, title: title || T('ai.newSession'), running: false, el: null, bodyEl: null, bubble: null };
+    tab.follow = true;
     tabs.set(id, tab);
     return tab;
   }
 
-  /** 一条 assistant 气泡（含其 tools 块） */
-  function newAssistantBubble(tab) {
-    const wrap = document.createElement('div');
-    wrap.className = 'msg ai';
-    wrap.innerHTML =
-      '<div class="role">AI</div>' +
-      '<div class="body">' +
-      '<div class="ai-tools"></div>' +
-      '<div class="ai-text"></div>' +
-      '</div>';
-    tab.bodyEl.appendChild(wrap);
-    tab.bubble = { wrap, tools: HQ('.ai-tools', wrap), text: HQ('.ai-text', wrap) };
-    scrollToEnd(tab);
-    return tab.bubble;
+  const node=(tag,cls,text)=>Object.assign(document.createElement(tag),{className:cls,textContent:text??''});
+  function waiting(tab,on){const load=tab.turn?.loading;if(load)load.hidden=!on;}
+  function beginTurn(tab,ev){
+    hideEmpty(tab);const wrap=node('section','chat-turn'),user=node('div','msg user'),userBody=node('div','body');
+    const ctx=ev.context||{}, bits=ctx.segments?.length?ctx.segments:[{text:ev.text},...(ctx.refs||[]).map(ref=>({ref}))];
+    for(const bit of bits){if(!bit.ref){userBody.append(document.createTextNode(bit.text||''));continue;}const ref=bit.ref;const label=node('span','sent-ref',(ref.kind==='skill'?'/':'@')+(ref.label||ref));label.dataset.refId=ref.id||'';label.title=[ref.kind,ref.id].filter(Boolean).join(' · ');userBody.append(label);}
+    user.append(node('div','role','你'),userBody);const ai=node('div','msg ai'),body=node('div','body'),loading=node('div','reply-loading','等待回复');loading.setAttribute('role','status');
+    ai.append(node('div','role','妙蛙'),body,loading);wrap.append(user,ai);tab.bodyEl.append(wrap);tab.turn={body,loading,tools:new Map(),segment:null};
+    if(!tab.named){tab.named=true;tab.title=(ev.text||ctx.refs?.[0]?.label||'对话').slice(0,20);renderTabBar()}scrollToEnd(tab);
   }
-
-  function addToolRow(tab, ev) {
-    if (!tab.bubble) newAssistantBubble(tab);
-    const row = document.createElement('div');
-    row.className = 'tool-row is-running';
-    row.dataset.toolId = ev.toolCallId;
-    row.innerHTML =
-      '<button class="tool-row-header" aria-expanded="false">' +
-        '<span class="tool-row-icon" aria-hidden>' + toolIcon(ev.name) + '</span>' +
-        '<span class="tool-row-name">' + esc(ev.label || ev.name) + '</span>' +
-        '<span class="tool-row-summary"></span>' +
-        '<span class="tool-row-state is-running"><span class="tool-row-state-dot" aria-hidden></span></span>' +
-        '<span class="tool-row-caret" aria-hidden>' +
-          '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3">' +
-          '<path d="M4.4 2.6 8 6l-3.6 3.4"/></svg>' +
-        '</span>' +
-      '</button>' +
-      '<div class="tool-row-body" hidden><pre class="tool-args"></pre></div>';
-
-    const pre = HQ('.tool-args', row);
-    try {
-      pre.textContent = JSON.stringify(ev.args || {}, null, 2);
-    } catch {
-      pre.textContent = String(ev.args);
-    }
-    const header = HQ('.tool-row-header', row);
-    header.addEventListener('click', () => {
-      const body = HQ('.tool-row-body', row);
-      const open = body.hidden;
-      body.hidden = !open;
-      header.setAttribute('aria-expanded', open ? 'true' : 'false');
-      row.classList.toggle('is-open', open);
-    });
-
-    tab.bubble.tools.appendChild(row);
-    scrollToEnd(tab);
-    return row;
-  }
-
-  function completeToolRow(tab, ev) {
-    const row = tab.bubble && HQ('[data-tool-id="' + ev.toolCallId + '"]', tab.bubble.tools);
-    if (!row) return;
-    row.classList.remove('is-running');
-    row.classList.toggle('is-error', !!ev.isError);
-    const state = HQ('.tool-row-state', row);
-    if (state) {
-      state.className = 'tool-row-state ' + (ev.isError ? 'is-error' : 'is-done');
-      state.innerHTML = ev.isError
-        ? '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 3l6 6M9 3l-6 6"/></svg>'
-        : '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.6 6.4 4.8 8.6 9.4 3.6"/></svg>';
-    }
-    const summary = HQ('.tool-row-summary', row);
-    if (summary) {
-      const dur = ev.durationMs ? ' · ' + (ev.durationMs / 1000).toFixed(1) + 's' : '';
-      summary.textContent = (ev.summary || '') + dur;
-    }
-    scrollToEnd(tab);
-  }
-
-  /* ---------------- 事件分发 ---------------- */
-
-  function onEvent(ev) {
-    if (!ev || !ev.sessionId) return;
-    const tab = tabs.get(ev.sessionId);
-    if (!tab) return;
-
-    switch (ev.type) {
-      case 'user':
-        tab.bubble = null;
-        {
-          const div = document.createElement('div');
-          div.className = 'msg user';
-          div.innerHTML =
-            '<div class="role">你</div><div class="body">' +
-            (ev.text ? '<div>' + esc(ev.text) + '</div>' : '') +
-            '</div>';
-          tab.bodyEl.appendChild(div);
-          scrollToEnd(tab);
-        }
-        break;
-
-      case 'run:start':
-        tab.running = true;
-        setRunning(tab, true);
-        break;
-
-      case 'assistant:start':
-        newAssistantBubble(tab);
-        break;
-
-      case 'assistant:delta':
-        if (!tab.bubble) newAssistantBubble(tab);
-        tab.bubble.text.textContent += ev.text;
-        scrollToEnd(tab);
-        break;
-
-      case 'assistant:thinking':
-        if (!tab.bubble) newAssistantBubble(tab);
-        tab.bubble.text.classList.add('is-thinking');
-        tab.bubble.text.textContent += ev.text;
-        scrollToEnd(tab);
-        break;
-
-      case 'assistant:end':
-        if (tab.bubble) tab.bubble.text.classList.remove('is-thinking');
-        break;
-
-      case 'assistant:error': {
-        if (!tab.bubble) newAssistantBubble(tab);
-        tab.bubble.text.classList.remove('is-thinking');
-        const err = document.createElement('div');
-        err.className = 'ai-error';
-        err.textContent = ev.error || '未知错误';
-        tab.bubble.wrap.appendChild(err);
-        scrollToEnd(tab);
-        break;
-      }
-
-      case 'tool:start':
-        addToolRow(tab, ev);
-        break;
-
-      case 'tool:end':
-        completeToolRow(tab, ev);
-        break;
-
-      case 'run:end':
-      case 'run:settled':
-        tab.running = false;
-        setRunning(tab, false);
-        break;
-
-      case 'book:changed':
-        // 工具改了稿子：让外面重读
-        window.MW_RELOAD_BOOK?.();
-        break;
-
-      default:
-        break;
+  function appendChunk(tab,cls,text){const t=tab.turn;if(!t)return;waiting(tab,false);if(t.segment?.className!==cls){t.segment=node('div',cls);t.segment.append(document.createTextNode(''));t.body.append(t.segment);}t.segment.firstChild.appendData(text);scrollToEnd(tab);}
+  function startTool(tab,ev){const t=tab.turn;if(!t)return;t.segment=null;let list=t.body.lastElementChild;if(!list?.classList.contains('turn-tools')){list=node('div','turn-tools');t.body.append(list)}
+    const row=node('div','tool-event'), line=node('div','tool-line'), icon=node('span','tool-icon');icon.innerHTML=toolIcon(ev.name);
+    const duration=node('time','tool-elapsed','—'),status=node('span','tool-status','执行中');row.dataset.toolId=ev.toolCallId;row.dataset.state='running';
+    line.append(icon,node('span','tool-name',ev.label||ev.name),duration,status);row.append(line);list.append(row);t.tools.set(ev.toolCallId,{row,line,duration,status});t.loading.textContent='正在调用工具';waiting(tab,true);scrollToEnd(tab);}
+  function finishTool(tab,ev){const t=tab.turn,entry=t?.tools.get(ev.toolCallId);if(!entry)return;const {row,line,duration,status}=entry;
+    const ms=Math.max(0,ev.durationMs??0);duration.textContent=ms<1000?Math.round(ms)+' ms':(ms/1000).toFixed(1)+' s';row.dataset.state=ev.isError?'error':'success';status.textContent=ev.isError?'失败 ▸':'成功';
+    if(ev.isError){const details=document.createElement('details'),summary=document.createElement('summary');summary.className='tool-line';summary.append(...line.childNodes);details.append(summary,node('pre','tool-error',ev.error||ev.summary||'未提供错误详情'));row.replaceChildren(details);}
+    t.loading.textContent='等待回复';waiting(tab,true);scrollToEnd(tab);}
+  function onEvent(ev){
+    if(ev?.type==='library:changed'){void window.MW_REFRESH_LIBRARY?.();if(ev.bookId===bookId)void window.MW_RELOAD_BOOK?.();return;}
+    if(ev?.type==='book:changed'){if(ev.bookId===bookId)void window.MW_RELOAD_BOOK?.();return;}
+    const tab=tabs.get(ev?.sessionId);if(!tab)return;
+    switch(ev.type){
+      case 'user':beginTurn(tab,ev);break;
+      case 'run:start':tab.running=true;setRunning(tab,true);waiting(tab,true);break;
+      case 'assistant:start':if(tab.turn){tab.turn.segment=null;tab.turn.loading.textContent='等待回复';waiting(tab,true)}break;
+      case 'assistant:thinking':appendChunk(tab,'ai-thinking',ev.text);break;
+      case 'assistant:delta':appendChunk(tab,'ai-text',ev.text);break;
+      case 'tool:start':startTool(tab,ev);break;
+      case 'tool:end':finishTool(tab,ev);break;
+      case 'assistant:error':waiting(tab,false);tab.turn?.body.append(node('div','ai-error',ev.error));scrollToEnd(tab);break;
+      case 'run:end':case 'run:settled':case 'idle':
+        waiting(tab,false);tab.running=false;setRunning(tab,false);
+        for(const {row,status} of tab.turn?.tools.values()||[])if(row.dataset.state==='running'){row.dataset.state='stopped';status.textContent='已停止'}break;
     }
   }
+  function setRunning(tab,running){const b=HQ('#btn-send');if(!b||tab.id!==activeId)return;const draft=window.MW_COMPOSER.read();b.disabled=!running&&!draft.text.trim()&&!draft.refs.length;b.dataset.mode=running?'stop':'send';b.classList.toggle('is-stop',running);b.title=T(running?'ai.stop':'ai.send');}
 
-  function setRunning(tab, running) {
-    const send = HQ('#btn-send');
-    if (tab.id === activeId) {
-      if (send) {
-        send.disabled = false;
-        send.setAttribute('data-mode', running ? 'stop' : 'send');
-        send.title = running ? T('ai.stop') : T('ai.send');
-        send.classList.toggle('is-stop', running);
-      }
-    }
-  }
-
-  /* ---------------- 发送 ---------------- */
-
-  function currentDocumentContext() {
-    const getter = window.MW_AI_CONTEXT;
-    if (typeof getter === 'function') {
-      try {
-        return getter() || null;
-      } catch {
-        return null;
-      }
-    }
-    return null;
-  }
-
-  function collectChips() {
-    const chips = Array.from(document.querySelectorAll('#draft-chips .composer-chip'));
-    return chips.map((c) => c.dataset.text || c.textContent || '').filter(Boolean);
-  }
-
-  async function ensureSession() {
-    if (activeId) return activeId;
-    const r = await api.ai.createSession({ bookId: window.MW_CURRENT_BOOK_ID || null });
+  async function ensureSession(forceNew = false) {
+    if (activeId && !forceNew) return activeId;
+    const target = bookId;
+    const r = await api.ai.createSession({ bookId: target });
     if (!r || !r.ok) throw new Error((r && r.error) || '创建会话失败');
+    if (target !== bookId) { await api.ai.deleteSession(r.session.id); throw new Error('作品已切换'); }
+    if (r.session.warnings?.length) toast(r.session.warnings.map(w => w.name + '：' + w.message).join('；'));
     const tab = ensureTab(r.session.id, r.session.title);
     if (!tab.bodyEl && root) attachTab(tab);
     activeId = tab.id;
@@ -262,51 +122,17 @@
     return tab.id;
   }
 
-  async function send(text) {
-    const askEl = HQ('#ask');
-    const chips = collectChips();
-    const body = (text !== undefined ? text : askEl?.value || '').trim();
-    if (!body && !chips.length) return;
-
-    // 正在跑就先停
-    const tab = tabs.get(activeId);
-    if (tab && tab.running) {
-      await api.ai.abort(activeId);
-      return;
-    }
-
-    let id;
-    try {
-      id = await ensureSession();
-    } catch (err) {
-      toast(err.message || String(err));
-      window.MW_SETTINGS?.open('model');
-      return;
-    }
-
-    const ctx = currentDocumentContext();
-    if (ctx) {
-      ctx.refs = chips;
-    } else if (chips.length) {
-      // 没有书的时候至少把 chip 文本带上
-    }
-
-    if (askEl) {
-      askEl.value = '';
-      askEl.style.height = 'auto';
-    }
-    const drafts = HQ('#draft-chips');
-    if (drafts) drafts.innerHTML = '';
-
-    const r = await api.ai.send({ sessionId: id, text: body, context: ctx });
-    if (!r || !r.ok) {
-      toast(r?.error || '发送失败');
-      const t = tabs.get(id);
-      if (t) {
-        t.running = false;
-        setRunning(t, false);
-      }
-    }
+  async function send(text){
+    if(tabs.get(activeId)?.running){await api.ai.abort(activeId);return;}
+    const composer=window.MW_COMPOSER,snapshot=text===undefined?composer.read():{text:String(text),refs:[],segments:[{text:String(text)}]};
+    if(creating||(!snapshot.text.trim()&&!snapshot.refs.length))return;
+    creating=true;const target=bookId, prepping=node('div','composer-wait reply-loading','准备回复');prepping.setAttribute('role','status');HQ('.composer').prepend(prepping);
+    let id;try{if(await window.MW_FLUSH_BOOK?.()===false)return;id=await ensureSession()}catch(e){toast(e.message);return}finally{creating=false;prepping.remove()}
+    if(target!==bookId||!tabs.has(id))return;
+    const tab=tabs.get(id);const ctx={...window.MW_AI_CONTEXT?.(),refs:snapshot.refs,segments:snapshot.segments};
+    if(JSON.stringify(composer.read().segments)===JSON.stringify(snapshot.segments))composer.clear();tab.running=true;setRunning(tab,true);
+    const res=await api.ai.send({sessionId:id,text:snapshot.text,context:ctx}).catch(e=>({ok:false,error:e.message}));
+    if(!res?.ok){waiting(tab,false);tab.running=false;if(activeId===id && !composer.read().segments.length)composer.restore(snapshot);setRunning(tab,false);toast(res?.error||'发送失败');}
   }
 
   /* ---------------- tabs ---------------- */
@@ -323,6 +149,10 @@
     list.appendChild(pane);
     tab.el = pane;
     tab.bodyEl = HQ('.ai-body', pane);
+    tab.bodyEl.addEventListener('scroll', () => {
+      const b = tab.bodyEl;
+      if (tab.id === activeId && b.clientHeight) tab.follow = b.scrollHeight - b.clientHeight - b.scrollTop <= 32;
+    }, { passive: true });
   }
 
   function hideEmpty(tab) {
@@ -335,6 +165,7 @@
     for (const [tid, tab] of tabs) {
       if (tab.el) tab.el.classList.toggle('is-active', tid === id);
     }
+    if (tabs.has(id)) scrollToEnd(tabs.get(id));
     renderTabBar();
     setRunning(tabs.get(id) || { id }, !!(tabs.get(id) && tabs.get(id).running));
   }
@@ -381,18 +212,21 @@
     if (add) add.addEventListener('click', () => newSession());
   }
 
-  function newSession() {
-    if (activeId) {
-      const t = tabs.get(activeId);
-      if (t) t.title = t.title || T('ai.newSession');
+  async function newSession() {
+    if (creating) return;
+    creating = true;
+    try { await ensureSession(true); } catch (e) { toast(e.message); } finally { creating = false; }
+  }
+
+  function setBook(id) {
+    if (bookId === id) return;
+    bookId = id; activeId = null;
+    for (const tab of tabs.values()) {
+      void api.ai.deleteSession(tab.id).catch(() => {});
+      cancelAnimationFrame(tab.frame); tab.el?.remove();
     }
-    return ensureSession()
-      .then(() => {
-        // 强制开一个新的
-        activeId = null;
-        return ensureSession();
-      })
-      .catch((err) => toast(err.message || String(err)));
+    tabs.clear(); renderTabBar(); setRunning({ id: null }, false);
+    window.MW_COMPOSER.clear();
   }
 
   function toast(msg) {
@@ -414,7 +248,7 @@
       head.parentElement.insertBefore(bar, head.nextSibling);
     }
 
-    // 会话内容容器
+    // 消息区容器：HTML 里已有 #ai-messages 就直接用，没有才补一个
     if (!HQ('#ai-messages')) {
       const box = document.createElement('div');
       box.id = 'ai-messages';
@@ -424,33 +258,6 @@
       else root.appendChild(box);
     }
 
-    // 让渲染层接管发送
-    const sendBtn = HQ('#btn-send');
-    if (sendBtn) {
-      sendBtn.addEventListener(
-        'click',
-        (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          send();
-        },
-        true
-      );
-    }
-    const askEl = HQ('#ask');
-    if (askEl) {
-      askEl.addEventListener(
-        'keydown',
-        (e) => {
-          if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-            e.preventDefault();
-            e.stopPropagation();
-            send();
-          }
-        },
-        true
-      );
-    }
 
     unsubscribe = api.ai.onEvent(onEvent);
     renderTabBar();
@@ -458,6 +265,8 @@
 
   window.MW_AI = {
     mount,
+    setBook,
+    projectChanged(id){if(id===bookId)selectTab(null);},
     send,
     newSession,
     onEvent,

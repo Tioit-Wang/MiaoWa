@@ -186,8 +186,10 @@
 | `list_books` | — | 元信息数组（含 `chapters/words/roles/lore` 计数），按 `updatedAt` 倒序 |
 | `read_book` | `{id}` | 整本书 |
 | `create_book` | `{title, genre?, status?, color?}` | 新书 |
-| `write_book` | `{book}` | 规范化后落盘的书 |
-| `delete_book` | `{id}` | 移入 `trash/` |
+| `write_book` | `{book, expectedRev?, chapterId?}` | 保存后返回含新 rev 的元信息；变更章节保存完整版本，指定 chapterId 也可为未变章节留版 |
+| `delete_book` | `{id, expectedRev?}` | 版本校验通过后移入 trash/ |
+| `list_chapter_versions` | `{id, chapterId, page?, pageSize?}` | 倒序的一页版本摘要与总数，不含正文 |
+| `read_chapter_version` | `{id, chapterId, version}` | 该版本完整章节对象 |
 | `snapshot` | `{id, label?}` | 快照文件路径 |
 | `list_snapshots` | `{id}` | 快照列表 |
 | `read_snapshot` | `{id, file}` | 快照内容 |

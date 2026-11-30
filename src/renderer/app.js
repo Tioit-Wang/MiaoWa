@@ -53,7 +53,8 @@ function toast(msg) {
 
 /* ---------- 保存 ---------- */
 let saveTimer = null;
-let saving = false;
+let dirty = false;
+let pendingSave = null;
 
 function markDirty() {
   $('#save-dot')?.classList.add('saving');
@@ -65,20 +66,28 @@ function syncSaved(text) {
   const t = $('#save-text');
   if (t) t.textContent = text || '已保存 ' + nowHM();
 }
-async function flushSave() {
-  if (!BOOK || saving) return;
-  saving = true;
-  try {
-    await api.invoke('write_book', { book: BOOK });
-    syncSaved();
-    LIB = await api.invoke('list_books');
-  } catch (e) {
-    toast('保存失败：' + e.message);
-  } finally {
-    saving = false;
-  }
+async function flushSave(chapterId = null) {
+  clearTimeout(saveTimer);
+  while (pendingSave) if (!(await pendingSave)) return false;
+  if (!BOOK || (!dirty && !chapterId)) return true;
+  const target = BOOK;
+  dirty = false;
+  pendingSave = (async () => {
+    try {
+      const meta = await api.invoke('write_book', { book: target, expectedRev: target.rev ?? 0, ...(chapterId ? {chapterId} : {}) });
+      target.rev = meta.rev;
+      if (!dirty && BOOK === target) syncSaved();
+      return true;
+    } catch (e) {
+      dirty = true; syncSaved('未保存');
+      toast('保存失败，已保留编辑内容：' + e.message);
+      return false;
+    } finally { pendingSave = null; }
+  })();
+  return pendingSave;
 }
 function scheduleSave(delay) {
+  dirty = true;
   markDirty();
   clearTimeout(saveTimer);
   saveTimer = setTimeout(flushSave, delay ?? 650);
@@ -177,6 +186,8 @@ async function openBook(id) {
   closeEntity();
   // 让 AI 工具知道该读写哪本书
   window.MW_CURRENT_BOOK_ID = BOOK.id;
+  window.MW_EDITOR_TOOLS.clockBook(BOOK.id);
+  window.MW_AI?.setBook(BOOK.id);
   api.ai.setBook(BOOK.id).catch(() => {});
 
   $('#shelf').classList.remove('is-active');
@@ -189,12 +200,14 @@ async function openBook(id) {
   syncSaved('已保存');
 }
 
-function backToShelf() {
-  captureChapter();
-  flushSave();
+async function backToShelf() {
+  if (!(await flushSave())) return;
   setFocus(false);
   closeEntity();
   window.MW_CURRENT_BOOK_ID = null;
+  window.MW_AI?.setBook(null);
+  window.MW_EDITOR_TOOLS.clockBook(null);
+  BOOK = null;
   api?.ai?.setBook?.(null)?.catch?.(() => {});
   $('#studio').classList.remove('is-active');
   $('#shelf').classList.add('is-active');
@@ -445,9 +458,9 @@ function renderSpeedBars(v) {
 setInterval(() => {
   const now = Date.now();
   speed.events = speed.events.filter((e) => now - e.t < 60000);
-  const idle = speed.events.length ? now - speed.events[speed.events.length - 1].t : Infinity;
+  const active = window.MW_EDITOR_TOOLS.clockTick(now);
   const sum = speed.events.reduce((a, e) => a + e.d, 0);
-  const v = idle > 7000 ? 0 : sum;
+  const v = active ? sum : 0;
   const el = $('#foot-speed');
   if (el) el.textContent = v;
   renderSpeedBars(v);
@@ -457,10 +470,12 @@ function bindEditor() {
   const doc = $('#doc');
   if (!doc) return;
   doc.addEventListener('input', () => {
+    window.MW_EDITOR_TOOLS.input();
     const n = textLen(doc.innerText);
     const delta = n - speed.lastChars;
     if (delta > 0) speed.events.push({ t: Date.now(), d: delta });
     speed.lastChars = n;
+    captureChapter();
     updateCounts();
     scheduleSave();
   });
@@ -915,7 +930,7 @@ function bindEntity() {
   });
 
   $('#ent-ref', root)?.addEventListener('click', () => {
-    addChip((S.entity.kind === 'role' ? '角色 · ' : '设定 · ') + (item.name || ''));
+    addChip(bookRef(S.entity.kind, item));
     toast('已引用到输入框');
   });
 
@@ -934,11 +949,7 @@ function bindEntity() {
   const title = $('#ent-name', root);
   if (title) {
     title.addEventListener('dragstart', (e) => {
-      e.dataTransfer.effectAllowed = 'copy';
-      e.dataTransfer.setData(
-        'text/plain',
-        (S.entity.kind === 'role' ? '角色 · ' : '设定 · ') + title.value
-      );
+      setDragRef(e.dataTransfer, bookRef(S.entity.kind, item));
       title.classList.add('is-dragging');
     });
     title.addEventListener('dragend', () => title.classList.remove('is-dragging'));
@@ -996,181 +1007,32 @@ function addLore() {
 }
 
 /* ============================================================
-   AI 面板（v1.0 本地：无模型调用）
+   输入框：文本与引用共享一个可编辑区。
    ============================================================ */
 function bindAiPanel() {
-  const strip = $('#tab-strip');
-  const menu = $('#tab-menu');
-  const moreBtn = $('#tab-more');
-  const addBtn = $('#tab-add');
-  if (strip) {
-    let seq = 4;
-    const tabs = () => $$('.session-tab', strip);
-    const activeTab = () => strip.querySelector('.session-tab.is-active');
-    const syncOverflow = () => {
-      if (!moreBtn) return;
-      moreBtn.classList.toggle('is-shown', strip.scrollWidth > strip.clientWidth + 1);
-    };
-    const activate = (tab) => {
-      if (!tab) return;
-      tabs().forEach((t) => {
-        const on = t === tab;
-        t.classList.toggle('is-active', on);
-        t.setAttribute('aria-selected', on ? 'true' : 'false');
-      });
-      tab.querySelector('.dirty')?.remove();
-      tab.scrollIntoView({ inline: 'nearest', block: 'nearest' });
-      syncOverflow();
-    };
-
-    addBtn?.addEventListener('click', () => {
-      const id = 's' + seq++;
-      const tab = document.createElement('button');
-      tab.className = 'session-tab';
-      tab.setAttribute('role', 'tab');
-      tab.dataset.tabId = id;
-      tab.title = '新会话 ' + id.slice(1);
-      tab.innerHTML = '<span class="tt">新会话 ' + id.slice(1) + '</span><span class="x" title="关闭">×</span>';
-      strip.appendChild(tab);
-      activate(tab);
-    });
-
-    strip.addEventListener('click', (e) => {
-      const tab = e.target.closest('.session-tab');
-      if (!tab) return;
-      if (e.target.closest('.x')) {
-        if (tabs().length === 1) return toast('至少要保留一个会话');
-        const wasActive = tab.classList.contains('is-active');
-        const next = tab.nextElementSibling || tab.previousElementSibling;
-        tab.remove();
-        if (wasActive) activate(next);
-        syncOverflow();
-        return;
-      }
-      activate(tab);
-    });
-
-    moreBtn?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const open = !menu.classList.contains('is-open');
-      if (open) {
-        menu.innerHTML = tabs().map((t) =>
-          '<button class="mi" data-tab-id="' + t.dataset.tabId + '">' +
-            '<span class="tt">' + t.querySelector('.tt').textContent + '</span>' +
-            (t.classList.contains('is-active') ? '<span class="mark">当前</span>' : '') +
-          '</button>'
-        ).join('');
-        $$('.mi', menu).forEach((mi) =>
-          mi.addEventListener('click', () => {
-            activate(tabs().find((x) => x.dataset.tabId === mi.dataset.tabId));
-            menu.classList.remove('is-open');
-          })
-        );
-      }
-      menu.classList.toggle('is-open', open);
-    });
-    document.addEventListener('click', (e) => {
-      if (e.target.closest('#tab-menu') || e.target.closest('#tab-more')) return;
-      menu?.classList.remove('is-open');
-    });
-    syncOverflow();
-  }
-
-  /* 输入框 */
-  const ask = $('#ask');
-  const sendBtn = $('#btn-send');
-  if (ask) {
-    const autoGrow = () => {
-      ask.style.height = 'auto';
-      ask.style.height = Math.min(ask.scrollHeight, 110) + 'px';
-    };
-    const syncSend = () => {
-      if (sendBtn) sendBtn.disabled = !ask.value.trim() && !$('#draft-chips')?.children.length;
-    };
-    ask.addEventListener('input', () => {
-      autoGrow();
-      syncSend();
-      updateAc(ask);
-    });
-    ask.addEventListener('keydown', (e) => {
-      if (acState.kind) {
-        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-          e.preventDefault();
-          const n = acState.items.length;
-          acState.active = (acState.active + (e.key === 'ArrowDown' ? 1 : n - 1)) % n;
-          drawAc();
-          return;
-        }
-        if (e.key === 'Enter' || e.key === 'Tab') {
-          e.preventDefault();
-          pickAc(acState.active);
-          return;
-        }
-        if (e.key === 'Escape') {
-          hideAc();
-          return;
-        }
-      }
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        sendAi();
-      }
-    });
-    sendBtn?.addEventListener('click', sendAi);
-    syncSend();
-  }
-
-  /* 模型 / 权限 / 上下文 三个弹层 */
-  const pops = [
-    ['#btn-perm', '#perm-menu'],
-    ['#btn-model', '#model-menu'],
-    ['#ctx-trigger', '#ctx-pop'],
-  ];
-  pops.forEach(([tsel, psel]) => {
-    const t = $(tsel);
-    const p = $(psel);
-    if (!t || !p) return;
-    t.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const open = !p.classList.contains('is-open');
-      pops.forEach(([, other]) => $(other)?.classList.remove('is-open'));
-      p.classList.toggle('is-open', open);
-      t.setAttribute('aria-expanded', open ? 'true' : 'false');
-    });
+  window.MW_COMPOSER.mount({
+    refs: () => !BOOK ? [] : [...BOOK.roles.map(r=>bookRef('role',r)), ...BOOK.lore.map(l=>bookRef('lore',l)), ...BOOK.chapters.map(c=>bookRef('chapter',c))],
+    skills: async () => { const id=BOOK?.id; if (!id) return []; const s=await api.projectSkills.list(id); return BOOK?.id!==id ? [] : s.skills.filter(x=>x.enabled).map(x=>({kind:'skill',id:x.name,bookId:id,label:x.name,hint:x.description})); },
+    send: sendAi,
   });
-  document.addEventListener('click', (e) => {
-    if (e.target.closest('.menu') || e.target.closest('.ctx-pop') || e.target.closest('.chip-btn') || e.target.closest('.ctx-trigger')) return;
-    pops.forEach(([, other]) => $(other)?.classList.remove('is-open'));
-  });
-  $$('#perm-menu .menu-item').forEach((item) =>
-    item.addEventListener('click', () => {
-      const label = $('#perm-label');
-      if (label) label.textContent = item.dataset.perm;
-      $('#perm-menu')?.classList.remove('is-open');
-    })
-  );
-  $$('#model-menu .menu-item').forEach((item) =>
-    item.addEventListener('click', () => {
-      const label = $('#model-label');
-      if (label) label.textContent = item.dataset.model;
-      $('#model-menu')?.classList.remove('is-open');
-    })
-  );
+  $('#btn-send').addEventListener('click', sendAi);
 }
 
-function addChip(text) {
-  const box = $('#draft-chips');
-  if (!box) return;
-  if ($('.composer-chip[data-text="' + text.replace(/"/g, '&quot;') + '"]')) return;
-  const chip = document.createElement('span');
-  chip.className = 'composer-chip';
-  chip.dataset.text = text;
-  chip.innerHTML = '<span>' + esc(text) + '</span><button class="x" title="移除">×</button>';
-  chip.querySelector('.x').addEventListener('click', () => chip.remove());
-  box.appendChild(chip);
-  const sendBtn = $('#btn-send');
-  if (sendBtn) sendBtn.disabled = false;
+const REF_MIME = 'application/x-miaowa-reference';
+const REF_KIND = { chapter: '章节', role: '角色', lore: '设定' };
+
+function bookRef(kind, item) {
+  if (!BOOK || !item?.id) return null;
+  return { kind, id: item.id, bookId: BOOK.id, label: item.title || item.name || '未命名' };
 }
+function refText(ref) { return (REF_KIND[ref.kind] ? REF_KIND[ref.kind] + ' · ' : '') + ref.label; }
+function setDragRef(transfer, ref) {
+  if (!ref) return;
+  transfer.effectAllowed = 'copy';
+  transfer.setData(REF_MIME, JSON.stringify(ref));
+  transfer.setData('text/plain', refText(ref));
+}
+function addChip(ref) { if (ref && (!ref.bookId || ref.bookId === BOOK?.id)) window.MW_COMPOSER.insert(ref); }
 
 /* AI 发送：交给 ai-panel.js 处理（真实模型 + 工具调用） */
 function sendAi() {
@@ -1181,71 +1043,6 @@ function sendAi() {
   toast('AI 面板未就绪');
 }
 
-/* @ / 插入引用 */
-let acState = { kind: null, items: [], active: 0 };
-
-function acItems(kind) {
-  if (kind === 'at') {
-    return [
-      ...(BOOK?.roles || []).map((r) => ({ name: '@' + r.name, hint: '角色' })),
-      ...(BOOK?.lore || []).map((l) => ({ name: '@' + l.name, hint: '设定 · ' + (l.cat || '') })),
-      ...(BOOK?.chapters || []).map((c) => ({ name: '@' + c.title, hint: '章节' })),
-    ];
-  }
-  return [
-    { name: '/续写', hint: '接续当前段落' },
-    { name: '/润色', hint: '收紧当前段落' },
-    { name: '/审核', hint: '一致性检查' },
-    { name: '/设定', hint: '生成设定卡' },
-  ];
-}
-
-function updateAc(ask) {
-  const m = /(^|\s)([@/])([^\s@/]*)$/.exec(ask.value.slice(0, ask.selectionStart));
-  const panel = $('#ac-panel');
-  if (!m || !panel) return hideAc();
-  const kind = m[2] === '@' ? 'at' : 'slash';
-  const q = m[3].toLowerCase();
-  const items = acItems(kind).filter((it) => it.name.slice(1).toLowerCase().includes(q));
-  if (!items.length) return hideAc();
-  acState = { kind, items, active: 0 };
-  drawAc();
-}
-
-function drawAc() {
-  const panel = $('#ac-panel');
-  if (!panel) return;
-  panel.innerHTML =
-    '<div class="ac-head">' + (acState.kind === 'at' ? '引用设定 / 章节' : '命令') + '</div>' +
-    acState.items.map((it, i) =>
-      '<button class="ac-item' + (i === acState.active ? ' is-active' : '') + '" data-i="' + i + '">' +
-        '<span class="ac-name">' + esc(it.name) + '</span><span class="ac-hint">' + esc(it.hint) + '</span>' +
-      '</button>'
-    ).join('') +
-    '<div class="ac-foot"><span>↑↓ 选择 · Enter 插入</span><span>Esc 关闭</span></div>';
-  panel.classList.add('is-open');
-  $$('.ac-item', panel).forEach((b) =>
-    b.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      pickAc(Number(b.dataset.i));
-    })
-  );
-}
-
-function hideAc() {
-  acState = { kind: null, items: [], active: 0 };
-  $('#ac-panel')?.classList.remove('is-open');
-}
-
-function pickAc(idx) {
-  const item = acState.items[idx];
-  const ask = $('#ask');
-  if (!item || !ask) return;
-  ask.value = ask.value.replace(/([@/])[^\s@/]*$/, '').replace(/\s+$/, '');
-  addChip(item.name);
-  hideAc();
-  ask.focus();
-}
 
 /* ============================================================
    拖到输入框
@@ -1258,14 +1055,9 @@ function bindDragToComposer() {
   nav.addEventListener('dragstart', (e) => {
     const row = e.target.closest('.chap, .nav-row');
     if (!row) return;
-    let label = '';
-    if (row.classList.contains('chap')) {
-      label = '章节 · ' + (row.querySelector('.nm')?.textContent || '');
-    } else {
-      label = (row.dataset.kind === 'role' ? '角色 · ' : '设定 · ') + (row.dataset.name || '');
-    }
-    e.dataTransfer.effectAllowed = 'copy';
-    e.dataTransfer.setData('text/plain', label);
+    const ref = row.classList.contains('chap') ? bookRef('chapter', BOOK?.chapters[Number(row.dataset.i)])
+      : bookRef(row.dataset.kind, entityItem(row.dataset.kind, Number(row.dataset.idx)));
+    setDragRef(e.dataTransfer, ref);
     row.classList.add('is-dragging');
   });
   nav.addEventListener('dragend', (e) => {
@@ -1283,12 +1075,17 @@ function bindDragToComposer() {
   shell.addEventListener('drop', (e) => {
     e.preventDefault();
     shell.classList.remove('is-drop');
-    const label = e.dataTransfer.getData('text/plain');
-    if (!label) return;
+    const data = e.dataTransfer.getData(REF_MIME);
+    let ref = { kind: 'text', label: e.dataTransfer.getData('text/plain') };
+    if (data) {
+      try { ref = JSON.parse(data); } catch { return; }
+      if (!ref || !Object.hasOwn(REF_KIND, ref.kind) || typeof ref.id !== 'string' || ref.bookId !== BOOK?.id) return;
+    }
+    if (!ref.label || typeof ref.label !== 'string') return;
     if (body.classList.contains('ai-off')) toggleAi();
-    addChip(label);
+    window.MW_COMPOSER.drop(ref, e.clientX, e.clientY);
     $('#ask')?.focus();
-    toast('已引用：' + label);
+    toast('已引用：' + refText(ref));
   });
 }
 
@@ -1309,7 +1106,7 @@ function bindKeys() {
       e.preventDefault();
       if (inStudio) {
         captureChapter();
-        flushSave().then(() => toast('已保存'));
+        flushSave(S.entity ? null : currentChapter()?.id).then(ok => { if (ok) toast('已保存'); });
       }
     }
     if ((e.ctrlKey || e.metaKey) && k === '\\') {
@@ -1321,10 +1118,7 @@ function bindKeys() {
       $('#q')?.focus();
     }
   });
-  window.addEventListener('beforeunload', () => {
-    captureChapter();
-    flushSave();
-  });
+  window.addEventListener('beforeunload', () => window.MW_EDITOR_TOOLS.clockBook(null));
 }
 
 /* ============================================================
@@ -1334,6 +1128,8 @@ async function boot() {
   bindChrome();
   bindNavTabs();
   bindEditor();
+  $('#btn-chapter-history').onclick=()=>{if (!S.entity && currentChapter()) window.MW_EDITOR_TOOLS.history(BOOK.id,currentChapter().id,currentChapter().title);};
+  $('#btn-project-settings').onclick=()=>window.MW_EDITOR_TOOLS.project(BOOK?.id);
   bindStudioChrome();
   bindAiPanel();
   bindDragToComposer();
@@ -1345,6 +1141,7 @@ async function boot() {
   try {
     const info = await api.info();
     document.title = '妙蛙写作 ' + info.version;
+    window.MW_EDITOR_TOOLS.setScope(info.dataDir);
     $('#btn-home')?.setAttribute('title', '书架 · 数据目录：' + info.dataDir);
   } catch {
     /* 忽略 */
@@ -1361,47 +1158,45 @@ async function bootShell() {
   // 让其它模块能 toast、能拿到当前书与上下文
   window.MW_TOAST = (msg) => toast(msg);
   window.MW_CURRENT_BOOK_ID = null;
-
-  // AI 需要的「当前章 + 引用 + 相关角色/设定」
-  window.MW_AI_CONTEXT = () => {
-    if (!BOOK) return null;
-    const c = currentChapter();
-    const text = c ? textLen(c.content ?? '') && c.content.replace(/<[^>]+>/g, '') : '';
-    const excerpt = text ? text.slice(0, 4000) : '';
-    return {
-      book: { title: BOOK.title, genre: BOOK.genre, status: BOOK.status },
-      chapter: c ? { id: c.id, title: c.title, excerpt } : null,
-      roles: (BOOK.roles || []).map((r) => ({ name: r.name, sub: r.sub, intro: (r.intro || '').slice(0, 200) })),
-      lore: (BOOK.lore || []).map((l) => ({ name: l.name, cat: l.cat, desc: (l.desc || '').slice(0, 240) })),
-    };
+  window.MW_FLUSH_BOOK = flushSave;
+  window.MW_PREPARE_WRITE = async id => { if (id && id !== BOOK?.id) return true; while (dirty || pendingSave) { if (!(await flushSave())) return false; } return true; };
+  window.MW_REFRESH_LIBRARY = async () => {
+    await refreshLibrary();
+    if (BOOK && !LIB.some(b => b.id === BOOK.id)) {
+      clearTimeout(saveTimer); dirty = false; BOOK = null;
+      await backToShelf();
+    }
   };
 
+  // Per-turn pointers only. Content is read by the session's book-scoped tools.
+  window.MW_AI_CONTEXT = () => BOOK ? { book: { id: BOOK.id }, chapter: { id: currentChapter()?.id } } : null;
+
   // AI 工具改了稿子之后重读，避免界面与磁盘打架
-  let reloading = false;
   window.MW_RELOAD_BOOK = async () => {
-    if (!BOOK || reloading) return;
-    reloading = true;
-    try {
-      const id = BOOK.id;
-      const fresh = await api.invoke('read_book', { id });
-      if (BOOK && BOOK.id === id) {
-        BOOK = fresh;
-        renderNav();
-        updateNavStats();
-        updateCounts();
-        syncSaved('已同步 AI 修改');
-      }
-    } catch {
-      /* 读不到就算了，别打断对话 */
-    } finally {
-      reloading = false;
+    const id = BOOK?.id;
+    if (!id) return;
+    const fresh = await api.invoke('read_book', { id }).catch(() => null);
+    if (!fresh || BOOK?.id !== id || (fresh.rev ?? 0) < (BOOK.rev ?? 0)) return;
+    if (dirty || pendingSave) { toast('作品已被 AI 修改，已保留你尚未保存的编辑。'); return; }
+    const chapterId = currentChapter()?.id;
+    const entityId = S.entity && entityItem(S.entity.kind, S.entity.idx)?.id;
+    BOOK = fresh;
+    $('#tb-file').textContent = '《' + BOOK.title + '》';
+    loadChapter(Math.max(0, BOOK.chapters.findIndex(c => c.id === chapterId)));
+    if (!BOOK.chapters.length) $('#doc').textContent = '';
+    if (S.entity) {
+      const list = S.entity.kind === 'role' ? BOOK.roles : BOOK.lore;
+      const idx = list.findIndex(x => x.id === entityId);
+      if (idx < 0) closeEntity(); else { S.entity.idx = idx; renderEntity(); }
     }
+    renderNav(); updateNavStats(); syncSaved('已同步 AI 修改');
   };
 
   // 设置落盘后生效
   window.MW_APPLY_SETTINGS = () => {
     // settings.js 已经处理了主题/字号/语言，这里只做应用层需要跟着变的事
     applyAiWidth();
+    window.MW_MODEL_PICKER?.sync();
   };
 
   // 加载设置：先应用，再决定要不要弹引导
@@ -1418,6 +1213,7 @@ async function bootShell() {
   }
   window.MW_SETTINGS?.mount();
   window.MW_AI?.mount();
+  window.MW_MODEL_PICKER?.mount();
 
   if (!settings || settings.onboardingDone !== true) {
     window.MW_ONBOARDING?.maybeShow();
