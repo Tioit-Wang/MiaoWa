@@ -50,6 +50,9 @@ pnpm run dist           # → release/MiaoWa-Setup-*.exe 与 MiaoWa-*-x64.zip
 
 ## 数据
 
+完整字段、枚举与不变量见 **[docs/DATA-MODEL.md](docs/DATA-MODEL.md)**。
+一句话概括：一个 JSON 文件 = 一本完整的书，正文是 HTML 片段。
+
 ```
 %APPDATA%\MiaoWa\
   settings.json          主题 / 语言 / 模型配置（不含 Key）
@@ -60,22 +63,33 @@ pnpm run dist           # → release/MiaoWa-Setup-*.exe 与 MiaoWa-*-x64.zip
     trash\
 ```
 
-书籍结构：
-
 ```json
 {
-  "id": "b-…", "title": "长夜渡", "genre": "悬疑", "status": "连载中",
-  "chapters": [{ "id": "c-…", "vol": "第一卷", "title": "雨夜来客",
-                 "state": "draft", "content": "<p>…</p>", "words": 169 }],
-  "roles": [{ "id": "r-…", "name": "沈砚", "sub": "捕头", "main": true,
+  "id": "b-demo-1", "title": "长夜渡", "genre": "悬疑 · 志怪", "status": "连载中",
+  "chapters": [{ "id": "c-1", "vol": "卷一 · 空山", "title": "第一章 雨夜来客",
+                 "state": "final", "content": "<p>…</p>", "words": 183 }],
+  "roles": [{ "id": "r-1", "name": "沈砚", "sub": "捕头", "main": true,
               "intro": "…", "personality": "…",
-              "states": [{ "cat": "位置", "ch": "第一章", "text": "在井边" }] }],
-  "lore": [{ "id": "l-…", "name": "义庄", "cat": "地址", "desc": "…" }]
+              "states": [{ "cat": "位置", "ch": "第一章 雨夜来客", "text": "抵达长夜渡镇口" }] }],
+  "lore": [{ "id": "l-1", "name": "长夜渡", "cat": "地址", "desc": "…", "aliases": ["渡口"] }]
 }
 ```
 
-正文是标准 HTML 片段，任何编辑器都能打开。便携模式：
-`pnpm start -- --data-dir=D:\稿子\妙蛙`。
+固定在 Rust 核心里的不变量（每次写入都执行，客户端传的参数不作数）：
+
+- `words` 由 `content` 去掉标签与空白后重算
+- `state` 只允许 `draft / revise / final`，非法归为 `draft`
+- `vol` 为空则继承上一章，再空补 `卷一`
+- `id` 缺了才补，有了**永不改写**
+- 写入原子：`<name>.json.tmp` → rename
+
+演示数据：
+
+```powershell
+node scripts/seed-demo.mjs --force    # 种一本《长夜渡》（5 章 / 3 角色 / 10 设定）
+```
+
+便携模式：`pnpm start -- --data-dir=D:\稿子\妙蛙`。
 
 ## AI
 

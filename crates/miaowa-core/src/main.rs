@@ -128,24 +128,145 @@ fn write_atomic(path: &Path, value: &Value) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| format!("落盘失败: {e}"))
 }
 
+/// 正文说到底是含 HTML 标签的一串字符。字数按「去掉标签、去掉空白后的字符数」算，
+/// 与渲染层 `textLen(innerText)` 的口径一致，避免两边数字对不上。
+fn count_words(content: &str) -> i64 {
+    let mut out = String::with_capacity(content.len());
+    let mut in_tag = false;
+    for ch in content.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.chars().filter(|c| !c.is_whitespace()).count() as i64
+}
+
+/// 把书规整成 docs/DATA-MODEL.md 里写的样子。
+/// 这里只做「补默认值 + 纠正明显非法值」，绝不删用户写的内容。
 fn norm_book(mut book: Value) -> Value {
-    if book["chapters"].as_array().is_none() {
-        book["chapters"] = json!([]);
+    if !book.is_object() {
+        book = json!({});
     }
-    if book["roles"].as_array().is_none() {
-        book["roles"] = json!([]);
+    for key in ["chapters", "roles", "lore"] {
+        if book[key].as_array().is_none() {
+            book[key] = json!([]);
+        }
     }
-    if book["lore"].as_array().is_none() {
-        book["lore"] = json!([]);
+    if book["title"].as_str().map(|s| s.trim().is_empty()).unwrap_or(true) {
+        book["title"] = json!("未命名");
     }
-    for c in book["chapters"].as_array_mut().unwrap() {
-        let content = c["content"].as_str().unwrap_or("").to_string();
-        let words = content
-            .chars()
-            .filter(|ch| !ch.is_whitespace())
-            .count() as i64;
-        c["words"] = json!(words);
+
+    // ---- 章节 ----
+    let mut last_vol = String::from("卷一");
+    if let Some(chapters) = book["chapters"].as_array_mut() {
+        for (i, c) in chapters.iter_mut().enumerate() {
+            if !c.is_object() {
+                *c = json!({});
+            }
+            if c["id"].as_str().map(|s| s.is_empty()).unwrap_or(true) {
+                c["id"] = json!(format!("c{}", i + 1));
+            }
+            if c["title"].as_str().map(|s| s.trim().is_empty()).unwrap_or(true) {
+                c["title"] = json!(format!("第 {} 章", i + 1));
+            }
+            // vol 空则继承上一章，再空就补「卷一」
+            let vol = c["vol"].as_str().unwrap_or("").trim().to_string();
+            let vol = if vol.is_empty() { last_vol.clone() } else { vol };
+            last_vol = vol.clone();
+            c["vol"] = json!(vol);
+
+            // state 只允许三个值
+            let state = c["state"].as_str().unwrap_or("draft");
+            let state = match state {
+                "draft" | "revise" | "final" => state,
+                _ => "draft",
+            };
+            c["state"] = json!(state);
+
+            // content 统一成字符串，并重算字数（不信任客户端传来的 words）
+            let content = match c["content"].as_str() {
+                Some(s) => s
+                    .replace("<p><br></p>", "")
+                    .replace("<p><br/></p>", "")
+                    .replace("<br>", "")
+                    .replace("<br/>", "")
+                    .trim()
+                    .to_string(),
+                None => String::new(),
+            };
+            let words = count_words(&content);
+            c["content"] = json!(content);
+            c["words"] = json!(words);
+        }
     }
+
+    // ---- 角色 ----
+    if let Some(roles) = book["roles"].as_array_mut() {
+        for (i, r) in roles.iter_mut().enumerate() {
+            if !r.is_object() {
+                *r = json!({});
+            }
+            if r["id"].as_str().map(|s| s.is_empty()).unwrap_or(true) {
+                r["id"] = json!(format!("r{}", i + 1));
+            }
+            if r["name"].as_str().map(|s| s.trim().is_empty()).unwrap_or(true) {
+                r["name"] = json!(format!("角色 {}", i + 1));
+            }
+            if !r["main"].is_boolean() {
+                r["main"] = json!(false);
+            }
+            for key in ["sub", "intro", "personality"] {
+                if !r[key].is_string() {
+                    r[key] = json!("");
+                }
+            }
+            if r["states"].as_array().is_none() {
+                r["states"] = json!([]);
+            }
+            if let Some(states) = r["states"].as_array_mut() {
+                states.retain(|s| s["text"].as_str().map(|t| !t.trim().is_empty()).unwrap_or(false));
+                for s in states.iter_mut() {
+                    if !s.is_object() {
+                        *s = json!({});
+                    }
+                    if s["cat"].as_str().map(|c| c.is_empty()).unwrap_or(true) {
+                        s["cat"] = json!("位置");
+                    }
+                    if !s["ch"].is_string() {
+                        s["ch"] = json!("");
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- 设定 ----
+    if let Some(lore) = book["lore"].as_array_mut() {
+        for (i, l) in lore.iter_mut().enumerate() {
+            if !l.is_object() {
+                *l = json!({});
+            }
+            if l["id"].as_str().map(|s| s.is_empty()).unwrap_or(true) {
+                l["id"] = json!(format!("l{}", i + 1));
+            }
+            if l["name"].as_str().map(|s| s.trim().is_empty()).unwrap_or(true) {
+                l["name"] = json!(format!("设定 {}", i + 1));
+            }
+            if !l["cat"].is_string() {
+                l["cat"] = json!("物品");
+            }
+            if !l["desc"].is_string() {
+                l["desc"] = json!("");
+            }
+            if l["aliases"].as_array().is_none() {
+                l["aliases"] = json!([]);
+            }
+        }
+    }
+
     book
 }
 
