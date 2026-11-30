@@ -1,0 +1,134 @@
+name: CI
+
+# 每次推 main 和每个 PR 都跑：Rust 核心协议自检 + JS 语法门禁。
+# 刻意不跑 electron 的完整 --smoke（需要图形环境，放本地）。
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+  pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    name: Rust core (build + protocol self-test)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/miaowa-core
+
+      - name: Build release binary
+        run: cargo build --release --manifest-path crates/miaowa-core/Cargo.toml
+
+      - name: Ping the sidecar over its JSON line protocol
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = 'crates/miaowa-core/target/release/miaowa-core.exe'
+          if (-not (Test-Path $bin)) { Write-Error "missing $bin"; exit 1 }
+
+          $dataDir = Join-Path $env:RUNNER_TEMP 'miaowa-ci'
+          $req = '{"id":1,"cmd":"ping"}'
+          $out = $req | & $bin "--data-dir=$dataDir"
+          Write-Host "raw: $out"
+
+          $line = ($out | Where-Object { $_.Trim().StartsWith('{') } | Select-Object -First 1)
+          if (-not $line) { Write-Error 'sidecar produced no JSON line'; exit 1 }
+
+          $msg = $line | ConvertFrom-Json
+          if ($msg.ok -ne $true) { Write-Error "ping failed: $line"; exit 1 }
+          if (-not $msg.data.version) { Write-Error "ping payload has no version: $line"; exit 1 }
+          Write-Host "sidecar ok, version $($msg.data.version)"
+
+  app:
+    name: Renderer / main syntax gate
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      # 依赖树里含原生/大型包，装一次要几分钟；语法门禁不需要 node_modules，
+      # 但 pnpm install 能证明 lockfile 与 package.json 是一致的。
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: package.json parses
+        shell: pwsh
+        run: node -e "const p=require('./package.json'); if(!p.version||!p.main){process.exit(1)}; console.log('pkg', p.version)"
+
+      - name: node --check main process
+        shell: pwsh
+        run: |
+          $files = @(
+            'src/main/index.js',
+            'src/main/settings.js',
+            'src/main/net.js',
+            'src/main/ai/provider.js',
+            'src/main/ai/tools.js',
+            'src/main/ai/service.js'
+          )
+          foreach ($f in $files) {
+            node --check $f
+            if ($LASTEXITCODE -ne 0) { Write-Error "syntax error in $f"; exit 1 }
+            Write-Host "ok $f"
+          }
+
+      - name: node --check renderer scripts
+        shell: pwsh
+        run: |
+          $files = @(
+            'src/renderer/app.js',
+            'src/renderer/i18n.js',
+            'src/renderer/settings.js',
+            'src/renderer/onboarding.js',
+            'src/renderer/ai-panel.js'
+          )
+          foreach ($f in $files) {
+            node --check $f
+            if ($LASTEXITCODE -ne 0) { Write-Error "syntax error in $f"; exit 1 }
+            Write-Host "ok $f"
+          }
+
+      - name: Preload syntax (CommonJS)
+        shell: pwsh
+        run: |
+          node --check src/preload/index.cjs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Renderer assets are referenced
+        shell: pwsh
+        run: |
+          $html = Get-Content 'src/renderer/index.html' -Raw
+          $need = @('styles.css','settings.css','ai-panel.css','app.js','i18n.js','settings.js','onboarding.js','ai-panel.js')
+          foreach ($n in $need) {
+            if ($html -notmatch [regex]::Escape($n)) { Write-Error "index.html does not reference $n"; exit 1 }
+          }
+          Write-Host 'all renderer assets referenced'

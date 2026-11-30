@@ -1,8 +1,8 @@
-﻿{
+{
   "name": "miaowa",
   "productName": "MiaoWa",
   "version": "0.1.0",
-  "description": "妙蛙写作 — 本地小说工作台",
+  "description": "妙蛙写作 — 本地优先的小说工作台（Electron + Rust + pi-sdk）",
   "private": true,
   "type": "module",
   "main": "src/main/index.js",
@@ -10,11 +10,28 @@
     "build:core": "cargo build --release --manifest-path crates/miaowa-core/Cargo.toml",
     "start": "electron .",
     "dev": "electron .",
-    "smoke": "electron . --smoke"
+    "smoke": "electron . --smoke",
+    "pack": "pnpm run build:core && electron-builder --win --x64 --dir --publish never",
+    "dist": "pnpm run build:core && electron-builder --win --x64 --publish never",
+    "release": "node scripts/release.mjs"
   },
-  "author": "MiaoWa",
+  "author": "Tioit-Wang",
   "license": "MIT",
+  "homepage": "https://github.com/Tioit-Wang/MiaoWa",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Tioit-Wang/MiaoWa.git"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "devDependencies": {
-    "electron": "43.4.1"
+    "electron": "43.4.1",
+    "electron-builder": "26.15.3"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.5.2",
+    "@earendil-works/pi-ai": "1.5.2",
+    "@earendil-works/pi-coding-agent": "1.5.2"
   }
 }

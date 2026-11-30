@@ -1,0 +1,55 @@
+# electron-builder 配置
+# 打包命令：pnpm run dist（Windows x64）
+#
+# 关键点：Rust 核心 miaowa-core.exe 必须放进 resources/bin/，
+# 因为 src/main/index.js 的 resolveCoreBin() 在打包态就是从那里找。
+
+appId: net.miaowa.app
+productName: MiaoWa
+copyright: Copyright © 2025 MiaoWa contributors
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - src/**/*
+  - package.json
+  - '!**/*.map'
+  - '!**/{test,tests,__tests__,example,examples}/**'
+  - '!**/*.{md,markdown}'
+
+# 只有 Windows 一条正式产线；macOS / Linux 留待后续补齐各自的 sidecar
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+    - target: zip
+      arch: [x64]
+  executableName: MiaoWa
+  artifactName: MiaoWa-${version}-${arch}.${ext}
+  extraResources:
+    - from: crates/miaowa-core/target/release/miaowa-core.exe
+      to: bin/miaowa-core.exe
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: 妙蛙写作
+  artifactName: MiaoWa-Setup-${version}.${ext}
+
+publish:
+  provider: github
+  owner: Tioit-Wang
+  repo: MiaoWa
+
+# 只保留中英文，省掉几十份 locale 包
+electronLanguages:
+  - en-US
+  - zh-CN
+  - zh_CN
+
+compression: normal

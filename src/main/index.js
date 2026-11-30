@@ -3,6 +3,10 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { SettingsStore, PROVIDER_PRESETS } from './settings.js';
+import { AiService } from './ai/service.js';
+import { testConnection, humanizeError, presetFor } from './ai/provider.js';
+import { resolveProxy, systemProxyFor, applySessionProxy, testProxy } from './net.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isDev = !app.isPackaged;
@@ -111,6 +115,7 @@ class CoreBridge {
 }
 
 let core = null;
+let ai = null;
 let mainWindow = null;
 
 function createWindow() {
@@ -161,6 +166,61 @@ function createWindow() {
           r.name = document.getElementById('ent-name')?.value || '';
           document.querySelector('.nav-tab[data-tab="lore"]')?.click();
           r.lore = document.querySelectorAll('#nav .nav-row').length;
+
+          // ---- v0.1.0 新增：设置 / 引导 / AI ----
+          r.settingsBtn = !!document.getElementById('btn-settings');
+          r.locale = window.MW_I18N ? window.MW_I18N.locale : 'missing';
+          r.tTitle = window.MW_I18N ? window.MW_I18N.t('settings.title') : 'missing';
+          r.onboardingVisible = !!document.querySelector('.ob-dialog');
+
+          // 跳过引导（首次启动会弹），确保主界面可交互
+          const skip = document.querySelector('[data-ob="skip"]');
+          if (skip) {
+            skip.click();
+            await new Promise((s) => setTimeout(s, 500));
+          }
+          const s1 = await window.miaowa.settings.get();
+          r.onboardingDone = s1.onboardingDone === true;
+          r.theme = s1.theme;
+          r.providerId = s1.model.providerId;
+
+          // 打开设置面板（直接调 API，排除按钮事件偶发干扰）
+          let openErr = '';
+          try {
+            await window.MW_SETTINGS.open();
+          } catch (e) {
+            openErr = String(e && e.message ? e.message : e);
+          }
+          await new Promise((s) => setTimeout(s, 400));
+          r.settingsOpen = !!document.querySelector('.st-dialog');
+          r.settingsNav = document.querySelectorAll('#st-nav button').length;
+          r.openErr = openErr;
+
+          // 切到外观，点暗色主题，确认 DOM 立即跟着变
+          document.querySelector('#st-nav button[data-sec="appearance"]')?.click();
+          await new Promise((s) => setTimeout(s, 150));
+          document.querySelector('[data-theme-pick="dark"]')?.click();
+          await new Promise((s) => setTimeout(s, 150));
+          r.liveTheme = document.documentElement.getAttribute('data-theme');
+
+          // 取消：应回滚
+          document.querySelector('.st-dialog [data-act="cancel"]')?.click();
+          await new Promise((s) => setTimeout(s, 250));
+          r.afterCancel = document.documentElement.getAttribute('data-theme');
+          r.settingsClosed = !document.querySelector('.st-dialog');
+
+          // 语言切换
+          if (window.MW_I18N) {
+            window.MW_I18N.setLocale('en');
+            r.enTitle = window.MW_I18N.t('settings.title');
+            window.MW_I18N.setLocale('zh-CN');
+          }
+
+          // AI 会话在缺 key 时应给出可读错误而不是崩
+          const sess = await window.miaowa.ai.createSession({});
+          r.aiSession = sess.ok ? 'ok' : String(sess.error || '').slice(0, 40);
+
+          r.toolCount = (await window.miaowa.ai.catalog()).tools.length;
           return r;
         })()`);
         console.log('SMOKE ' + JSON.stringify(out));
@@ -185,6 +245,41 @@ app.whenReady().then(() => {
   const dataDir = resolveDataDir();
   core = new CoreBridge(resolveCoreBin(), dataDir);
 
+  // 设置与 AI 运行时。settings.json 放在 userData 下（与 workspace 同级），
+  // 这样 --data-dir 便携模式换稿子不会顺带把 key 弄丢。
+  const settingsStore = new SettingsStore(path.join(app.getPath('userData')));
+  ai = new AiService({
+    bridge: core,
+    onEvent: (payload) => {
+      try {
+        mainWindow?.webContents.send('ai:event', payload);
+      } catch {
+        /* 窗口没了 */
+      }
+    },
+  });
+
+  /** 每次设置变化都要重新算代理，并把它装到 Electron session 上 */
+  const applyNetwork = async () => {
+    const settings = settingsStore.runtime();
+    const sysProxy = settings.network.mode === 'system' ? await systemProxyFor(mainWindow) : '';
+    const proxyUrl = resolveProxy(settings, sysProxy);
+    await applySessionProxy(mainWindow, proxyUrl);
+    return { proxyUrl, settings };
+  };
+
+  /** 测试连接：用未保存的草稿也能测 */
+  const settingsForTest = (draft) => {
+    const merged = settingsStore.runtime();
+    if (draft && typeof draft === 'object') {
+      if (draft.model) merged.model = { ...merged.model, ...draft.model };
+      if (draft.network) merged.network = { ...merged.network, ...draft.network };
+      // 草稿里的 apiKey 是用户刚输入的明文
+      if (!merged.model.apiKey && draft.model?.apiKey) merged.model.apiKey = draft.model.apiKey;
+    }
+    return merged;
+  };
+
   ipcMain.handle('core:invoke', async (_e, { cmd, args }) => {
     try {
       const data = await core.invoke(cmd, args || {});
@@ -194,6 +289,92 @@ app.whenReady().then(() => {
     }
   });
 
+  /* ---------------- 设置 ---------------- */
+  ipcMain.handle('settings:get', async () => {
+    try {
+      const r = await applyNetwork();
+      return { ...settingsStore.get(), effectiveProxy: r.proxyUrl };
+    } catch (err) {
+      console.error('[settings:get]', err);
+      return settingsStore.get();
+    }
+  });
+
+  ipcMain.handle('settings:set', async (_e, { patch }) => {
+    const saved = settingsStore.update(patch || {});
+    const r = await applyNetwork();
+    return { ...saved, effectiveProxy: r.proxyUrl };
+  });
+
+  ipcMain.handle('settings:presets', async () => PROVIDER_PRESETS);
+
+  /* ---------------- 模型 / 网络探活 ---------------- */
+  ipcMain.handle('ai:test', async (_e, { settings: draft } = {}) => {
+    try {
+      const merged = settingsForTest(draft);
+      const r = await applyNetwork();
+      if (r.proxyUrl) {
+        const res = await testConnection(merged, merged.model.apiKey || '', { timeoutMs: 25000 });
+        return res;
+      }
+      // 有代理时走全局 dispatcher（applyNetwork 已经设好），这里复用同一路径
+      return await testConnection(merged, merged.model.apiKey || '', { timeoutMs: 25000 });
+    } catch (err) {
+      return { ok: false, error: humanizeError(err?.message || String(err)) };
+    }
+  });
+
+  ipcMain.handle('net:testProxy', async (_e, { settings: draft } = {}) => {
+    try {
+      const merged = settingsForTest(draft);
+      const sysProxy = merged.network.mode === 'system' ? await systemProxyFor(mainWindow) : '';
+      return await testProxy(merged, sysProxy);
+    } catch (err) {
+      return { ok: false, error: humanizeError(err?.message || String(err)) };
+    }
+  });
+
+  /* ---------------- AI 会话 ---------------- */
+  ipcMain.handle('ai:session:create', async (_e, { title, bookId } = {}) => {
+    try {
+      if (bookId) ai.setBook(bookId);
+      const session = ai.createSession({ settings: settingsStore.runtime(), title });
+      return { ok: true, session };
+    } catch (err) {
+      return { ok: false, error: humanizeError(err?.message || String(err)) };
+    }
+  });
+
+  ipcMain.handle('ai:session:delete', async (_e, { sessionId } = {}) => ({ ok: ai.dispose(sessionId) }));
+
+  ipcMain.handle('ai:session:history', async (_e, { sessionId } = {}) => ({
+    ok: true,
+    messages: ai.history(sessionId),
+  }));
+
+  ipcMain.handle('ai:session:setBook', async (_e, { bookId } = {}) => {
+    ai.setBook(bookId);
+    return { ok: true };
+  });
+
+  ipcMain.handle('ai:send', async (_e, { sessionId, text, context } = {}) => {
+    try {
+      await ai.send({ sessionId, text, context });
+      return { ok: true };
+    } catch (err) {
+      const error = humanizeError(err?.message || String(err));
+      return { ok: false, error };
+    }
+  });
+
+  ipcMain.handle('ai:abort', async (_e, { sessionId } = {}) => ({ ok: await ai.abort(sessionId) }));
+
+  ipcMain.handle('ai:catalog', async () => ({
+    ok: true,
+    tools: ai.tools.map((t) => ({ name: t.name, label: t.label, description: t.description })),
+    presets: PROVIDER_PRESETS,
+  }));
+
   ipcMain.handle('app:info', async () => ({
     name: '妙蛙写作',
     version: app.getVersion(),
@@ -202,7 +383,9 @@ app.whenReady().then(() => {
     node: process.versions.node,
     platform: process.platform,
     dataDir: core?.dataDir ?? '',
+    settingsDir: app.getPath('userData'),
     coreBin: core?.bin ?? null,
+    github: 'https://github.com/Tioit-Wang/MiaoWa',
   }));
 
   ipcMain.handle('app:openDataDir', async () => {
@@ -219,14 +402,16 @@ app.whenReady().then(() => {
   });
   ipcMain.handle('win:close', () => mainWindow?.close());
 
-  ipcMain.handle('dialog:confirm', async (_e, { title, message }) => {
+  ipcMain.handle('dialog:confirm', async (_e, opts) => {
+    // 兼容两种调用：confirm(title, message) 与 confirm({title,message})
+    const o = typeof opts === 'string' ? { title: opts } : opts || {};
     const r = await dialog.showMessageBox(mainWindow, {
       type: 'warning',
       buttons: ['取消', '确定'],
       defaultId: 0,
       cancelId: 0,
-      title: title || '确认',
-      message: message || '',
+      title: o.title || '确认',
+      message: o.message || '',
     });
     return r.response === 1;
   });

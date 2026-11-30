@@ -1,0 +1,172 @@
+name: Release
+
+# 两条通道：
+#   正式版   tag v0.2.0        → 正常 GitHub Release，标记为 latest
+#   开发版   tag v0.2.0-beta.1 → 预发布（prerelease），不抢 latest
+#
+# 判断方式：tag 名里含 "-" 即开发版。
+#
+# 发一版：
+#   node scripts/release.mjs 0.2.0 --tag --push
+#   node scripts/release.mjs 0.2.0-beta.1 --tag --push
+#
+# 也可以手动跑（workflow_dispatch），默认 dry_run=true，只构建不发布。
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '只构建、不发布（默认 true）'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify (version consistency + build)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/miaowa-core
+
+      # tag 与 package.json 必须严格一致，否则构建出来的包版本是错的。
+      - name: Compare tag with package.json
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'.TrimStart('v')
+          $pkgVersion = node -p "require('./package.json').version"
+          Write-Host "tag=$tag package.json=$pkgVersion"
+          if ($tag -ne $pkgVersion) {
+            Write-Error "Tag v$tag 与 package.json 的 $pkgVersion 不一致。先跑 node scripts/release.mjs $tag --tag"
+            exit 1
+          }
+
+      - name: Build Rust core
+        run: cargo build --release --manifest-path crates/miaowa-core/Cargo.toml
+
+      - name: Ping the sidecar
+        shell: pwsh
+        run: |
+          $bin = 'crates/miaowa-core/target/release/miaowa-core.exe'
+          $dataDir = Join-Path $env:RUNNER_TEMP 'miaowa-rel'
+          $out = '{"id":1,"cmd":"ping"}' | & $bin "--data-dir=$dataDir"
+          $line = ($out | Where-Object { $_.Trim().StartsWith('{') } | Select-Object -First 1)
+          if (-not $line) { Write-Error 'no JSON from sidecar'; exit 1 }
+          if (($line | ConvertFrom-Json).ok -ne $true) { Write-Error "ping failed: $line"; exit 1 }
+          Write-Host 'sidecar ok'
+
+  build:
+    name: Build Windows x64
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/miaowa-core
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build core sidecar
+        run: cargo build --release --manifest-path crates/miaowa-core/Cargo.toml
+
+      - name: Package (nsis + zip, no self-publish)
+        run: pnpm exec electron-builder --win --x64 --publish never
+
+      # 打包后的应用从 resources/bin 找 sidecar，这里必须真的有它。
+      - name: Assert the sidecar shipped inside the package
+        shell: pwsh
+        run: |
+          $exe = 'release/win-unpacked/resources/bin/miaowa-core.exe'
+          if (-not (Test-Path $exe)) {
+            Write-Error "打包产物里没有 $exe —— extraResources 没生效"
+            Get-ChildItem release -Recurse -Depth 2 | Select-Object -First 40 FullName
+            exit 1
+          }
+          $dataDir = Join-Path $env:RUNNER_TEMP 'miaowa-packaged'
+          $out = '{"id":1,"cmd":"ping"}' | & $exe "--data-dir=$dataDir"
+          $line = ($out | Where-Object { $_.Trim().StartsWith('{') } | Select-Object -First 1)
+          if (-not $line) { Write-Error 'packaged sidecar produced no JSON'; exit 1 }
+          if (($line | ConvertFrom-Json).ok -ne $true) { Write-Error "packaged sidecar ping failed: $line"; exit 1 }
+          Write-Host 'packaged sidecar ok'
+
+      - name: List artifacts
+        shell: pwsh
+        run: Get-ChildItem release -File | Select-Object Name, Length | Format-Table -AutoSize
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-x64
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            release/*.exe
+            release/*.zip
+            release/latest*.yml
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/') && inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List artifacts
+        run: ls -la dist/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          # 版本号里带 "-" 的就是开发版
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}
+          name: ${{ contains(github.ref_name, '-') && format('妙蛙写作 {0}（开发版）', github.ref_name) || format('妙蛙写作 {0}（正式版）', github.ref_name) }}
+          body: |
+            ${{ contains(github.ref_name, '-') && '这是**开发版**，功能可能不稳定，建议与正式版分开安装。' || '这是**正式版**。' }}
+
+            Windows x64：
+            - `MiaoWa-Setup-*.exe` —— 安装版（NSIS，可选安装目录）
+            - `MiaoWa-*-x64.zip` —— 免安装版，解压即用
+
+            首次启动会引导设置「主题 / 语言 / 模型」。AI 需要自备 API Key（默认 DeepSeek）。
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

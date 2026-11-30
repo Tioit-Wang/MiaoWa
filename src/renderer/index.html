@@ -5,6 +5,8 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:;">
 <title>妙蛙写作</title>
 <link rel="stylesheet" href="./styles.css">
+<link rel="stylesheet" href="./settings.css">
+<link rel="stylesheet" href="./ai-panel.css">
 </head>
 <body>
 
@@ -214,7 +216,7 @@
         </section>
 
         <!-- ---------- AI 编辑器 ---------- -->
-        <aside class="col col-ai">
+        <aside class="col col-ai" id="panel-ai">
           <div class="ai-resizer" id="ai-resizer" title="拖动调整宽度"></div>
 
           <div class="ai-head">
@@ -535,7 +537,11 @@
 <div class="focus-hint">Ctrl+\ 退出专注</div>
 <div class="toast" id="toast"></div>
 
-
+<!-- 经典脚本按依赖顺序加载：app.js 先起，随后是 i18n / 设置 / 引导 / AI -->
 <script src="./app.js"></script>
+<script src="./i18n.js"></script>
+<script src="./settings.js"></script>
+<script src="./onboarding.js"></script>
+<script src="./ai-panel.js"></script>
 </body>
 </html>

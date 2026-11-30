@@ -175,6 +175,9 @@ async function openBook(id) {
   S.entity = null;
   S.navTab = 'chapters';
   closeEntity();
+  // 让 AI 工具知道该读写哪本书
+  window.MW_CURRENT_BOOK_ID = BOOK.id;
+  api.ai.setBook(BOOK.id).catch(() => {});
 
   $('#shelf').classList.remove('is-active');
   $('#studio').classList.add('is-active');
@@ -191,6 +194,8 @@ function backToShelf() {
   flushSave();
   setFocus(false);
   closeEntity();
+  window.MW_CURRENT_BOOK_ID = null;
+  api?.ai?.setBook?.(null)?.catch?.(() => {});
   $('#studio').classList.remove('is-active');
   $('#shelf').classList.add('is-active');
   $('#tb-file').textContent = '书架';
@@ -1167,39 +1172,13 @@ function addChip(text) {
   if (sendBtn) sendBtn.disabled = false;
 }
 
+/* AI 发送：交给 ai-panel.js 处理（真实模型 + 工具调用） */
 function sendAi() {
-  const ask = $('#ask');
-  const thread = $('#thread');
-  if (!ask || !thread) return;
-  const text = ask.value.trim();
-  const chips = $$('#draft-chips .composer-chip').map((c) => c.dataset.text);
-  if (!text && !chips.length) return;
-
-  const div = document.createElement('div');
-  div.className = 'msg user';
-  div.innerHTML =
-    '<div class="role">你</div><div class="body">' +
-    (chips.length ? '<div>' + esc(chips.join('  ')) + '</div>' : '') +
-    (text ? '<div>' + esc(text) + '</div>' : '') +
-    '</div>';
-  thread.appendChild(div);
-  ask.value = '';
-  ask.style.height = 'auto';
-  $('#draft-chips').innerHTML = '';
-  const sendBtn = $('#btn-send');
-  if (sendBtn) sendBtn.disabled = true;
-  thread.scrollTop = thread.scrollHeight;
-
-  setTimeout(() => {
-    const reply = document.createElement('div');
-    reply.className = 'msg ai';
-    reply.innerHTML =
-      '<div class="role">AI</div><div class="body">' +
-      'v1.0 本地版尚未接入模型。这条消息只演示会话结构——接线后，这里会带着当前章与引用卡一起送给模型。' +
-      '</div>';
-    thread.appendChild(reply);
-    thread.scrollTop = thread.scrollHeight;
-  }, 420);
+  if (window.MW_AI && typeof window.MW_AI.send === 'function') {
+    window.MW_AI.send();
+    return;
+  }
+  toast('AI 面板未就绪');
 }
 
 /* @ / 插入引用 */
@@ -1371,6 +1350,78 @@ async function boot() {
     /* 忽略 */
   }
   await refreshLibrary();
+  await bootShell();
+}
+
+/* ============================================================
+   外壳：设置 / 引导 / AI 面板
+   这些模块在独立的经典脚本里，app.js 只负责给出它们要的钩子。
+   ============================================================ */
+async function bootShell() {
+  // 让其它模块能 toast、能拿到当前书与上下文
+  window.MW_TOAST = (msg) => toast(msg);
+  window.MW_CURRENT_BOOK_ID = null;
+
+  // AI 需要的「当前章 + 引用 + 相关角色/设定」
+  window.MW_AI_CONTEXT = () => {
+    if (!BOOK) return null;
+    const c = currentChapter();
+    const text = c ? textLen(c.content ?? '') && c.content.replace(/<[^>]+>/g, '') : '';
+    const excerpt = text ? text.slice(0, 4000) : '';
+    return {
+      book: { title: BOOK.title, genre: BOOK.genre, status: BOOK.status },
+      chapter: c ? { id: c.id, title: c.title, excerpt } : null,
+      roles: (BOOK.roles || []).map((r) => ({ name: r.name, sub: r.sub, intro: (r.intro || '').slice(0, 200) })),
+      lore: (BOOK.lore || []).map((l) => ({ name: l.name, cat: l.cat, desc: (l.desc || '').slice(0, 240) })),
+    };
+  };
+
+  // AI 工具改了稿子之后重读，避免界面与磁盘打架
+  let reloading = false;
+  window.MW_RELOAD_BOOK = async () => {
+    if (!BOOK || reloading) return;
+    reloading = true;
+    try {
+      const id = BOOK.id;
+      const fresh = await api.invoke('read_book', { id });
+      if (BOOK && BOOK.id === id) {
+        BOOK = fresh;
+        renderNav();
+        updateNavStats();
+        updateCounts();
+        syncSaved('已同步 AI 修改');
+      }
+    } catch {
+      /* 读不到就算了，别打断对话 */
+    } finally {
+      reloading = false;
+    }
+  };
+
+  // 设置落盘后生效
+  window.MW_APPLY_SETTINGS = () => {
+    // settings.js 已经处理了主题/字号/语言，这里只做应用层需要跟着变的事
+    applyAiWidth();
+  };
+
+  // 加载设置：先应用，再决定要不要弹引导
+  let settings = null;
+  try {
+    settings = await api.settings.get();
+  } catch {
+    settings = null;
+  }
+  if (settings) {
+    window.MW_SETTINGS?.setSaved(settings);
+    window.MW_SETTINGS?.apply(settings);
+    if (settings.locale && window.MW_I18N) window.MW_I18N.setLocale(settings.locale);
+  }
+  window.MW_SETTINGS?.mount();
+  window.MW_AI?.mount();
+
+  if (!settings || settings.onboardingDone !== true) {
+    window.MW_ONBOARDING?.maybeShow();
+  }
 }
 
 boot();

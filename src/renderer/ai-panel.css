@@ -1,0 +1,279 @@
+/* ============================================================
+   妙蛙写作 · AI 面板（会话 tabs / 消息流 / 工具行）
+   ============================================================ */
+
+/* ---------- 会话 tabs ---------- */
+.ai-tabs {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line, #ecedef);
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex: none;
+}
+.ai-tabs::-webkit-scrollbar {
+  display: none;
+}
+.ai-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border: none;
+  background: transparent;
+  border-radius: 5px;
+  font-family: inherit;
+  font-size: 11.5px;
+  color: var(--ink-3, #8b8f93);
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 150px;
+  flex: none;
+}
+.ai-tab:hover {
+  background: var(--bg-sunken, #f4f5f6);
+  color: var(--ink-2, #56514a);
+}
+.ai-tab.is-active {
+  background: var(--accent-soft, #fbf1ee);
+  color: var(--accent, #c4472e);
+}
+.ai-tab-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ai-tab-x {
+  font-size: 13px;
+  line-height: 1;
+  opacity: 0.5;
+  padding: 0 1px;
+  border-radius: 3px;
+}
+.ai-tab-x:hover {
+  opacity: 1;
+  background: rgba(0, 0, 0, 0.07);
+}
+.ai-tab-add {
+  font-size: 13px;
+  padding: 0 7px;
+  color: var(--ink-4, #a9a294);
+}
+
+/* ---------- 消息容器 ---------- */
+.ai-messages {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.ai-pane {
+  display: none;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.ai-pane.is-active {
+  display: flex;
+}
+.ai-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px 4px;
+}
+.ai-body::-webkit-scrollbar {
+  width: 10px;
+}
+.ai-body::-webkit-scrollbar-thumb {
+  background: var(--line-2, #dfe1e4);
+  border-radius: 99px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+.ai-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--ink-4, #a9a294);
+  pointer-events: none;
+}
+
+/* ---------- 工具行（对齐 PI-Desktop 的 tools 语言） ---------- */
+.ai-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.ai-tools:empty {
+  display: none;
+}
+.tool-row {
+  border: 1px solid var(--line, #ecedef);
+  border-radius: 7px;
+  background: var(--bg-soft, #fafafb);
+  overflow: hidden;
+}
+.tool-row-header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 9px;
+  border: none;
+  background: transparent;
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--ink-2, #56514a);
+  cursor: pointer;
+  text-align: left;
+}
+.tool-row-header:hover {
+  background: var(--bg-sunken, #f4f5f6);
+}
+.tool-row-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: var(--ink-3, #8b8f93);
+}
+.tool-row-name {
+  flex: none;
+  font-weight: 500;
+  color: var(--ink, #1d1d1f);
+}
+.tool-row-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-4, #a9a294);
+  font-size: 11.5px;
+}
+.tool-row-state {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  color: var(--ink-4, #a9a294);
+}
+.tool-row-state.is-done {
+  color: #3d7a52;
+}
+.tool-row-state.is-error {
+  color: var(--accent, #c4472e);
+}
+.tool-row-state-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent, #c4472e);
+  animation: tool-pulse 1.1s ease-in-out infinite;
+}
+@keyframes tool-pulse {
+  0%,
+  100% {
+    opacity: 0.25;
+    transform: scale(0.8);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+.tool-row-caret {
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: var(--ink-4, #a9a294);
+  transition: transform 140ms ease;
+}
+.tool-row.is-open .tool-row-caret {
+  transform: rotate(90deg);
+}
+.tool-row.is-error {
+  border-color: var(--accent-line, #f0d3cb);
+  background: var(--accent-soft, #fbf1ee);
+}
+.tool-row-body {
+  border-top: 1px solid var(--line, #ecedef);
+  padding: 8px 10px;
+  background: var(--bg, #fff);
+}
+.tool-args {
+  margin: 0;
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--ink-2, #56514a);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 200px;
+  overflow: auto;
+}
+
+/* ---------- 正文与错误 ---------- */
+.ai-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.75;
+}
+.ai-text:empty {
+  display: none;
+}
+.ai-text.is-thinking {
+  color: var(--ink-3, #8b8f93);
+  font-style: italic;
+}
+.ai-error {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: #fdf0ee;
+  border: 1px solid #f3d6cf;
+  color: #a33a26;
+  font-size: 12px;
+  line-height: 1.6;
+}
+html[data-theme='dark'] .ai-error {
+  background: rgba(196, 71, 46, 0.14);
+  border-color: rgba(196, 71, 46, 0.3);
+  color: #f0a294;
+}
+
+/* 发送键切成停止 */
+#btn-send.is-stop {
+  background: var(--ink, #1d1d1f) !important;
+  border-color: var(--ink, #1d1d1f) !important;
+}
+#btn-send.is-stop svg {
+  display: none;
+}
+#btn-send.is-stop::after {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: 1.5px;
+  background: #fff;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tool-row-state-dot {
+    animation: none;
+    opacity: 1;
+  }
+}
