@@ -146,15 +146,17 @@ export async function testConnection(settings, apiKey, { timeoutMs = 25000 } = {
   }
 }
 
-/** 把常见的上游错误翻成人话 */
+/** 把常见的上游错误翻成人话。顺序有讲究：余额/额度的正文里也带 403/429，得先判。 */
 export function humanizeError(msg) {
   const text = String(msg || '');
-  if (/401|unauthorized|invalid.*api.*key|incorrect api key/i.test(text)) return 'API Key 无效或已过期（401）';
-  if (/403|forbidden/i.test(text)) return '没有访问该模型的权限（403）';
-  if (/404|not found/i.test(text)) return '接口地址或模型名不存在（404），检查 Base URL 与模型 ID';
-  if (/429|rate limit|too many/i.test(text)) return '请求太频繁或额度用尽（429）';
+  if (/insufficient|balance|quota|exceeded your current quota|insufficient_quota|余额|额度/i.test(text))
+    return '账户余额不足或额度用尽，请到服务商后台充值';
+  if (/401|unauthorized|invalid.*api.*key|incorrect api key|auth.*fail/i.test(text)) return 'API Key 无效或已过期（401）';
+  if (/403|forbidden|no access|not allowed/i.test(text)) return '没有访问该模型的权限（403）';
+  if (/404|not found|model.*does not exist|unknown model/i.test(text)) return '接口地址或模型名不存在（404），检查 Base URL 与模型 ID';
+  if (/429|rate limit|too many requests/i.test(text)) return '请求太频繁（429），稍后再试';
   if (/ENOTFOUND|EAI_AGAIN|getaddrinfo/i.test(text)) return '域名解析失败，检查网络或代理设置';
   if (/ECONNREFUSED|ECONNRESET|ETIMEDOUT|socket hang up/i.test(text)) return '连接被拒绝或超时，检查网络或代理设置';
-  if (/insufficient|balance|quota/i.test(text)) return '账户余额不足或额度用尽';
+  if (/context.*length|too many tokens|maximum context/i.test(text)) return '上下文超出模型上限，换更短的引用或更大的模型';
   return text.slice(0, 400) || '未知错误';
 }
