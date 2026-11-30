@@ -1,0 +1,17 @@
+[package]
+name = "miaowa-core"
+version = "1.0.0"
+edition = "2021"
+description = "妙蛙写作 · 本地数据核心（JSON 行协议）"
+
+[[bin]]
+name = "miaowa-core"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true

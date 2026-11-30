@@ -1,0 +1,9 @@
+node_modules/
+crates/*/target/
+dist/
+out/
+release/
+*.log
+.DS_Store
+Thumbs.db
+src/renderer/__probe.html

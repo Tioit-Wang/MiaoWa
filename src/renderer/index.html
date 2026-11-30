@@ -1,0 +1,541 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:;">
+<title>妙蛙写作</title>
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+
+<div class="app">
+
+  <!-- ============ 标题栏：home · 折叠 | 品牌 | — □ × ============ -->
+  <div class="titlebar">
+    <div class="tb-group">
+      <button class="tb-btn" id="btn-home" title="书架">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">
+          <path d="M2.6 7.2 8 2.7l5.4 4.5V13a.8.8 0 0 1-.8.8H9.6V9.6H6.4v4.2H3.4a.8.8 0 0 1-.8-.8z"/>
+        </svg>
+      </button>
+      <button class="tb-btn" id="btn-toggle-nav" title="折叠目录（Ctrl+\）">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+          <rect x="2.2" y="3.2" width="11.6" height="9.6" rx="1.7"/>
+          <path d="M6.4 3.2v9.6"/>
+        </svg>
+      </button>
+    </div>
+    <span class="tb-sep"></span>
+    <span class="tb-brand">墨渡</span>
+    <span class="tb-file" id="tb-file">书架</span>
+
+    <div class="win-group">
+      <button class="win-btn" id="win-min" title="最小化">
+        <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M3 7h8"/></svg>
+      </button>
+      <button class="win-btn" id="win-max" title="最大化">
+        <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="3.5" y="3.5" width="7" height="7"/></svg>
+      </button>
+      <button class="win-btn close" id="win-close" title="关闭">
+        <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M3.6 3.6l6.8 6.8M10.4 3.6l-6.8 6.8"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <div class="workspace">
+
+    <!-- ==================== 书架 ==================== -->
+    <div id="shelf" class="view is-active">
+      <div class="shelf-top">
+        <h1 class="shelf-h1">书架</h1>
+        <span class="shelf-sub" id="shelf-sub"></span>
+
+        <label class="search">
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3">
+            <circle cx="6.2" cy="6.2" r="3.9"/><path d="M9.2 9.2 12 12"/>
+          </svg>
+          <input id="q" type="text" placeholder="搜索书名、章节、人物" autocomplete="off">
+        </label>
+
+        <div class="shelf-actions">
+          <button class="btn-line2" id="btn-import">导入稿件</button>
+          <button class="btn-dark" id="btn-new">新建作品</button>
+        </div>
+      </div>
+
+      <div class="shelf-body">
+        <div class="shelf-filters" id="filters">
+          <button class="filter" data-f="all" aria-selected="true">全部</button>
+          <button class="filter" data-f="连载中" aria-selected="false">连载中</button>
+          <button class="filter" data-f="已完成" aria-selected="false">已完成</button>
+          <button class="filter" data-f="构思中" aria-selected="false">构思中</button>
+          <div class="shelf-count" id="shelf-count"></div>
+        </div>
+
+        <div class="grid" id="grid"><!-- 由 JS 渲染 --></div>
+      </div>
+    </div>
+    <!-- ==================== 写作台 ==================== -->
+    <div id="studio" class="view">
+      <div class="studio-grid">
+
+        <!-- ---------- 目录列表 ---------- -->
+        <aside class="col col-nav">
+          <div class="nav-head">
+            <span class="nav-title">目录列表</span>
+            <div class="nav-tools">
+              <button data-mode="tree" aria-pressed="true" title="结构">
+                <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3">
+                  <path d="M2.5 3.5h9M2.5 7h9M2.5 10.5h6"/>
+                </svg>
+              </button>
+              <button data-mode="outline" aria-pressed="false" title="大纲">
+                <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3">
+                  <rect x="2.5" y="2.5" width="9" height="3.4" rx="1"/>
+                  <rect x="2.5" y="8.1" width="9" height="3.4" rx="1"/>
+                </svg>
+              </button>
+              <button id="btn-add-chap" title="新建章节">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                  <path d="M8 3.4v9.2M3.4 8h9.2"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="nav-sub">
+            <span>全书 <b id="nav-words">—</b> 字</span>
+            <span><b id="nav-chaps">0</b> 章</span>
+          </div>
+
+          <div class="nav-scroll" id="nav"><!-- JS 渲染 --></div>
+
+          <!-- 底部：小角标 icon（章节 / 角色 / 设定） -->
+          <div class="nav-foot">
+            <div class="nav-tabs" id="nav-tabs">
+              <button class="nav-tab is-active" data-tab="chapters" title="章节">
+                <svg width="15" height="15" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3">
+                  <path d="M2.6 3.6h8.8M2.6 7h8.8M2.6 10.4h5.6"/>
+                </svg>
+              </button>
+              <button class="nav-tab" data-tab="roles" title="角色">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3">
+                  <circle cx="8" cy="5.6" r="2.6"/>
+                  <path d="M3.2 13.2c0-2.4 2.1-4 4.8-4s4.8 1.6 4.8 4"/>
+                </svg>
+              </button>
+              <button class="nav-tab" data-tab="lore" title="设定">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3">
+                  <path d="M3 3.2h6.2a1.6 1.6 0 0 1 1.6 1.6v8H4.6A1.6 1.6 0 0 1 3 11.2z"/>
+                  <path d="M4.6 3.2v9.6"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </aside>
+
+        <!-- ---------- 编辑器 ---------- -->
+        <section class="col col-main">
+
+          <!-- 顶部：胶囊悬浮导航 + 功能按钮 -->
+          <div class="ed-head">
+            <div class="pill">
+              <button class="pill-btn" id="pill-catalog" title="折叠 / 展开目录">
+                <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3">
+                  <path d="M2.5 3.5h9M2.5 7h9M2.5 10.5h6"/>
+                </svg>
+              </button>
+              <span class="pill-sep"></span>
+              <div class="crumb-pill chapter-picker" id="pill-chap-picker" title="切换章节">
+                <span class="vol" id="crumb-vol">卷一 · 空山</span>
+                <span class="sep-i">›</span>
+                <span class="chapter" id="crumb-chapter">第一章 雨夜来客</span>
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3">
+                  <path d="M3 4.8 6 7.6l3-2.8"/>
+                </svg>
+              </div>
+              <!-- 临时列表：点「卷 › 章节」展开 -->
+              <div class="chap-bubble" id="chap-bubble" hidden></div>
+            </div>
+
+            <div class="right">
+              <div class="pill icon-pill">
+                <button class="pill-btn" id="btn-review" title="AI 审核">
+                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3">
+                    <path d="M2.5 7.2 5.4 10l6-6.4"/>
+                  </svg>
+                </button>
+                <span class="pill-sep"></span>
+                <button class="pill-btn" id="btn-ai-toggle" title="显示 / 隐藏 AI 面板">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3">
+                    <rect x="2.2" y="3.2" width="11.6" height="9.6" rx="1.7"/>
+                    <path d="M9.6 3.2v9.6"/>
+                  </svg>
+                </button>
+                <button class="pill-btn" id="btn-focus" title="专注（Ctrl+\）">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3">
+                    <path d="M6 2.6H3.2a.6.6 0 0 0-.6.6V6M10 2.6h2.8a.6.6 0 0 1 .6.6V6M6 13.4H3.2a.6.6 0 0 1-.6-.6V10M10 13.4h2.8a.6.6 0 0 0 .6-.6V10"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 中间：正文 -->
+          <div class="ed-scroll" id="ed-scroll">
+            <article class="doc" id="doc" contenteditable="true" spellcheck="false"></article>
+          </div>
+
+          <!-- 角色 / 设定：复用中间区域做编辑界面 -->
+          <div class="entity-view" id="entity-view" hidden>
+            <div class="entity-scroll">
+              <div class="entity-body" id="entity-body"></div>
+            </div>
+          </div>
+          <!-- 底部：字数 | 编辑速度 -->
+          <div class="ed-foot">
+            <span class="item">字数 <b id="foot-chars">0</b></span>
+            <span class="divider"></span>
+            <span class="item">
+              编辑速度 <b id="foot-speed">0</b> 字/分
+              <span class="speed-bar" id="speed-bar"></span>
+            </span>
+            <span class="divider"></span>
+            <span class="item" id="foot-state">草稿</span>
+
+            <div class="right">
+              <span class="item"><span class="save-dot" id="save-dot"></span><span id="save-text">已保存</span></span>
+              <span class="item">
+                今日 <b id="foot-goal">1,240</b>/2,000
+                <span class="goal-mini"><i id="goal-bar" style="width:62%"></i></span>
+              </span>
+            </div>
+          </div>
+        </section>
+
+        <!-- ---------- AI 编辑器 ---------- -->
+        <aside class="col col-ai">
+          <div class="ai-resizer" id="ai-resizer" title="拖动调整宽度"></div>
+
+          <div class="ai-head">
+            <span class="t">AI 编辑器</span>
+            <span class="badge">在线</span>
+            <span class="sp" id="ai-mode">续写</span>
+          </div>
+
+          <!-- 会话 tabs：新建就是加号 -->
+          <div class="session-tabs">
+            <div class="tab-strip" id="tab-strip" role="tablist" aria-label="会话">
+              <button class="session-tab is-active" role="tab" aria-selected="true" data-tab-id="s1">
+                <span class="tt">第三章开头 · 味道入口</span>
+                <span class="dirty" title="有未读"></span>
+                <span class="x" title="关闭">×</span>
+              </button>
+              <button class="session-tab" role="tab" aria-selected="false" data-tab-id="s2">
+                <span class="tt">第二章定稿 · 井与鞋</span>
+                <span class="x" title="关闭">×</span>
+              </button>
+              <button class="session-tab" role="tab" aria-selected="false" data-tab-id="s3">
+                <span class="tt">设定梳理 · 老渡头</span>
+                <span class="x" title="关闭">×</span>
+              </button>
+            </div>
+
+            <button class="tab-more" id="tab-more" title="全部会话" aria-haspopup="menu" aria-expanded="false">
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4">
+                <path d="M3 4.6 6 7.4l3-2.8"/>
+              </svg>
+            </button>
+            <button class="tab-add" id="tab-add" title="新建会话">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M8 3.4v9.2M3.4 8h9.2"/>
+              </svg>
+            </button>
+            <div class="tab-menu" id="tab-menu" role="menu"></div>
+          </div>
+
+          <div class="thread" id="thread">
+
+            <div class="msg ai">
+              <div class="role">AI</div>
+              <div class="body">
+                第二章读完了。第三章开头我建议从「味道」切进去，别再写雨。
+              </div>
+            </div>
+
+            <div class="msg user">
+              <div class="role">你</div>
+              <div class="body">按第二章的节奏写第三章开头，别解释设定。</div>
+            </div>
+
+            <!-- ── 工具调用分组（折叠态） ── -->
+            <div class="process-activity-group" id="grp-1">
+              <button class="tool-activity-header" aria-expanded="false">
+                <span class="tool-activity-icon" aria-hidden>
+                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2">
+                    <path d="M7 1.6 8.4 5.6 12.4 7 8.4 8.4 7 12.4 5.6 8.4 1.6 7l4-1.4z"/>
+                  </svg>
+                </span>
+                <span class="tool-activity-label">读取文件并编辑文件</span>
+                <span class="turn-sep" aria-hidden>·</span>
+                <span class="tool-activity-count tool-activity-ops">4 次操作</span>
+                <span class="tool-activity-caret" aria-hidden>
+                  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3">
+                    <path d="M4.4 2.6 8 6l-3.6 3.4"/>
+                  </svg>
+                </span>
+              </button>
+
+              <div class="process-activity-body" hidden>
+
+                <!-- 思考块 -->
+                <div class="tool-row thinking">
+                  <button class="tool-row-header" aria-expanded="false">
+                    <span class="tool-row-icon" aria-hidden>
+                      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2">
+                        <path d="M7 1.6 8.4 5.6 12.4 7 8.4 8.4 7 12.4 5.6 8.4 1.6 7l4-1.4z"/>
+                      </svg>
+                    </span>
+                    <span class="tool-row-name">
+                      <span class="text-shimmer" data-active="false">
+                        <span class="text-shimmer-base" aria-hidden="true">思考</span>
+                        <span class="text-shimmer-peak" aria-hidden="true">思考</span>
+                      </span>
+                    </span>
+                    <span class="tool-row-summary">1.4s</span>
+                    <span class="tool-row-caret" aria-hidden>
+                      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3">
+                        <path d="M4.4 2.6 8 6l-3.6 3.4"/>
+                      </svg>
+                    </span>
+                  </button>
+                  <div class="tool-row-body" hidden>
+                    <div class="thinking-prose">
+                      第二章的节奏是三短一长，靠物件推进。第三章不能再用天气开场，
+                      要换一个感官入口——井水变咸之后，全镇最先坏掉的是味觉。
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 读取 -->
+                <div class="tool-row">
+                  <button class="tool-row-header" aria-expanded="false">
+                    <span class="tool-row-icon" aria-hidden>
+                      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2">
+                        <rect x="3.2" y="1.8" width="7.6" height="10.4" rx="1.2"/>
+                        <path d="M5.2 4.8h3.6M5.2 7.2h3.6"/>
+                      </svg>
+                    </span>
+                    <span class="tool-row-name">读取</span>
+                    <span class="tool-row-summary">02 井底的第三个人.md</span>
+                    <span class="tool-row-state is-done"><span class="tool-row-state-dot" aria-hidden></span></span>
+                    <span class="tool-row-caret" aria-hidden>
+                      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3">
+                        <path d="M4.4 2.6 8 6l-3.6 3.4"/>
+                      </svg>
+                    </span>
+                  </button>
+                  <div class="tool-row-body" hidden>
+                    <div class="code-block">天亮时雨停了，镇子像被人从水里捞出来，挂在檐下滴水。
+
+沈砚是被吵醒的。巷口围了人，说西头的井一夜之间变了味，
+咸得能腌菜。他不信，跑去尝了一口，舌头下面是海。</div>
+                  </div>
+                </div>
+
+                <!-- 读取（第二章） -->
+                <div class="tool-row">
+                  <button class="tool-row-header" aria-expanded="false">
+                    <span class="tool-row-icon" aria-hidden>
+                      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2">
+                        <rect x="3.2" y="1.8" width="7.6" height="10.4" rx="1.2"/>
+                        <path d="M5.2 4.8h3.6M5.2 7.2h3.6"/>
+                      </svg>
+                    </span>
+                    <span class="tool-row-name">读取</span>
+                    <span class="tool-row-summary">01 雨夜来客.md</span>
+                    <span class="tool-row-state is-done"><span class="tool-row-state-dot" aria-hidden></span></span>
+                    <span class="tool-row-caret" aria-hidden>
+                      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3">
+                        <path d="M4.4 2.6 8 6l-3.6 3.4"/>
+                      </svg>
+                    </span>
+                  </button>
+                  <div class="tool-row-body" hidden>
+                    <div class="code-block">雨下到第三天，镇上的狗都不叫了。
+
+沈砚是子时听见敲门声的。三下，不快不慢……</div>
+                  </div>
+                </div>
+
+                <!-- 编辑（diff） -->
+                <div class="tool-row">
+                  <button class="tool-row-header" aria-expanded="false">
+                    <span class="tool-row-icon" aria-hidden>
+                      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2">
+                        <path d="M2.6 11.4l.6-2.6 6-6 2 2-6 6z"/>
+                        <path d="M8 4l2 2"/>
+                      </svg>
+                    </span>
+                    <span class="tool-row-name">编辑</span>
+                    <span class="tool-row-summary">03 灯下不语.md  +2 −1</span>
+                    <span class="tool-row-state is-done"><span class="tool-row-state-dot" aria-hidden></span></span>
+                    <span class="tool-row-caret" aria-hidden>
+                      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3">
+                        <path d="M4.4 2.6 8 6l-3.6 3.4"/>
+                      </svg>
+                    </span>
+                  </button>
+                  <div class="tool-row-body" hidden>
+                    <div class="diff">
+                      <div class="diff-line ctx"><span class="ln">12</span><span> 那一夜没人敢点灯。整条巷子黑着，只有沈砚家还亮着。</span></div>
+                      <div class="diff-line del"><span class="ln">13</span><span>- 他找不到灯罩，索性把灯放在窗台上。</span></div>
+                      <div class="diff-line add"><span class="ln">13</span><span>+ 他把灯搁在窗台，灯芯朝外——好让过路的人看见。</span></div>
+                      <div class="diff-line add"><span class="ln">14</span><span>+ 灯罩始终没找到。</span></div>
+                    </div>
+                  </div>
+                </div>
+
+              </div>
+            </div>
+
+            <!-- ── 单条工具（批量读取，运行中） ── -->
+            <div class="tool-row" id="row-batch">
+              <button class="tool-row-header" aria-expanded="false">
+                <span class="tool-row-icon" aria-hidden>
+                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2">
+                    <rect x="4.4" y="1.9" width="7" height="9" rx="1.1"/>
+                    <path d="M2.7 4.3v7.1a1 1 0 0 0 1 1h5.6"/>
+                  </svg>
+                </span>
+                <span class="tool-row-name">批量读取</span>
+                <span class="tool-row-summary">3 个文件 · 6,840 行</span>
+                <span class="tool-row-state is-running" id="batch-state">
+                  <span class="tool-row-state-dot" aria-hidden></span>
+                </span>
+                <span class="tool-row-caret" aria-hidden>
+                  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3">
+                    <path d="M4.4 2.6 8 6l-3.6 3.4"/>
+                  </svg>
+                </span>
+              </button>
+              <div class="tool-row-body" hidden>
+                <div class="file-list">
+                  <div class="fi"><span>01 雨夜来客.md</span><span class="ln">3,420 行</span></div>
+                  <div class="fi"><span>02 井底的第三个人.md</span><span class="ln">4,110 行</span></div>
+                  <div class="fi"><span>人物卡 · 沈砚.md</span><span class="ln">128 行</span></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="msg ai" style="margin-top:10px">
+              <div class="role">AI</div>
+              <div class="body">
+                第三章从「咸」开始写，第一句不给解释。下面这版先不落盘，你看着改。
+              </div>
+            </div>
+
+            <div class="sug" id="sug-1">
+              <div class="sug-head">建议稿 · 尚未写入正文</div>
+              <div class="sug-body">
+                <p>那天早上，全镇的人都尝到了海。</p>
+                <p>沈砚蹲在井沿，把手伸进去，又抽回来。指尖上挂着一层白霜似的盐粒，风一吹，化了。</p>
+              </div>
+              <div class="sug-foot">
+                <button class="ok">采纳并插入</button>
+                <button class="no">丢弃</button>
+              </div>
+            </div>
+
+          </div>
+
+          <!-- ── 输入框 ── -->
+          <div class="composer">
+            <div class="composer-shell" id="composer-shell">
+              <div class="composer-input-wrap">
+                <div class="draft-chips" id="draft-chips"></div>
+                <textarea class="composer-input" id="ask" rows="1"
+                  placeholder="描述你想要的改动，@ 引用设定，/ 使用命令"></textarea>
+                <div class="ac-panel" id="ac-panel"></div>
+              </div>
+
+              <div class="composer-toolbar">
+                <div class="composer-left">
+                  <button class="icon-btn" id="btn-plus" title="添加文件">
+                    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                      <path d="M8 3.2v9.6M3.2 8h9.6"/>
+                    </svg>
+                  </button>
+
+                  <button class="chip-btn" id="btn-perm" aria-haspopup="menu" aria-expanded="false">
+                    <span id="perm-label">每次询问</span>
+                    <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4">
+                      <path d="M3 4.6 6 7.4l3-2.8"/>
+                    </svg>
+                  </button>
+                  <div class="menu from-left" id="perm-menu" role="menu">
+                    <div class="menu-label">权限模式</div>
+                    <button class="menu-item" data-perm="每次询问">每次询问<span class="check">✓</span></button>
+                    <button class="menu-item" data-perm="允许编辑">允许编辑</button>
+                    <button class="menu-item" data-perm="全自动">全自动</button>
+                  </div>
+                </div>
+
+                <div class="composer-right">
+                  <button class="ctx-trigger" id="ctx-trigger" aria-haspopup="dialog" aria-expanded="false">
+                    <svg class="ctx-ring" viewBox="0 0 24 24" aria-hidden="true">
+                      <circle class="track" cx="12" cy="12" r="9"></circle>
+                      <circle class="progress" id="ctx-progress" cx="12" cy="12" r="9"
+                        stroke-dasharray="56.55" stroke-dashoffset="32.8"></circle>
+                    </svg>
+                    <span class="ctx-value" id="ctx-value">42%</span>
+                  </button>
+                  <div class="ctx-pop" id="ctx-pop" role="dialog">
+                    <h4>已用 42% 上下文</h4>
+                    <div class="sub">200,000 tokens · 剩余 116k</div>
+                    <div class="ctx-bar"><i style="width:42%"></i></div>
+                    <div class="ctx-row"><span>本章全文</span><span>8,420</span></div>
+                    <div class="ctx-row"><span>人物 · 沈砚 / 老渡头</span><span>1,180</span></div>
+                    <div class="ctx-row"><span>卷一梗概</span><span>620</span></div>
+                    <div class="ctx-row"><span>工具返回</span><span>24,600</span></div>
+                    <div class="ctx-row"><span>缓存命中</span><span>68%</span></div>
+                  </div>
+
+                  <button class="chip-btn" id="btn-model" aria-haspopup="menu" aria-expanded="false">
+                    <span id="model-label">Astra 6.2 · 高</span>
+                    <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4">
+                      <path d="M3 4.6 6 7.4l3-2.8"/>
+                    </svg>
+                  </button>
+                  <div class="menu from-right" id="model-menu" role="menu">
+                    <div class="menu-label">模型</div>
+                    <button class="menu-item" data-model="Astra 6.2 · 高">Astra 6.2<span class="meta">推理 高</span></button>
+                    <button class="menu-item" data-model="Astra 6.2 · 低">Astra 6.2<span class="meta">推理 低</span></button>
+                    <button class="menu-item" data-model="Terra 6.1 · 中">Terra 6.1<span class="meta">推理 中</span></button>
+                    <button class="menu-item" data-model="Flash 4.1">Flash 4.1<span class="meta">快</span></button>
+                  </div>
+
+                  <button class="send-btn" id="btn-send" title="发送" disabled>
+                    <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5">
+                      <path d="M7 11.4V2.6M3.4 6.2 7 2.6l3.6 3.6"/>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </aside>
+
+      </div>
+    </div>
+
+  </div><!-- /workspace -->
+</div><!-- /app -->
+
+<div class="focus-hint">Ctrl+\ 退出专注</div>
+<div class="toast" id="toast"></div>
+
+
+<script src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+﻿{
+  "name": "miaowa",
+  "productName": "MiaoWa",
+  "version": "0.1.0",
+  "description": "妙蛙写作 — 本地小说工作台",
+  "private": true,
+  "type": "module",
+  "main": "src/main/index.js",
+  "scripts": {
+    "build:core": "cargo build --release --manifest-path crates/miaowa-core/Cargo.toml",
+    "start": "electron .",
+    "dev": "electron .",
+    "smoke": "electron . --smoke"
+  },
+  "author": "MiaoWa",
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "43.4.1"
+  }
+}
