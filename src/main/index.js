@@ -1,4 +1,5 @@
 import { app, BrowserWindow, ipcMain, dialog, session, shell } from 'electron';
+import { createDiagnostics, errorCode } from './diagnostics.js';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -12,6 +13,8 @@ import { discoverModels } from './ai/discovery.js';
 import { ModelMetadata } from './ai/model-metadata.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const log = createDiagnostics(path.join(app.getPath('userData'), 'logs'));
+app.once('ready', () => log('app.ready', { version: app.getVersion(), electron: process.versions.electron, chrome: process.versions.chrome }));
 const isDev = !app.isPackaged;
 
 /** 数据目录：默认放在 userData 下的 workspace，可用 --data-dir 覆盖（便携模式） */
@@ -48,6 +51,7 @@ class CoreBridge {
 
   start() {
     if (!this.bin) {
+      log('core.missing');
       this.startError = '未找到 miaowa-core 可执行文件，请先运行 pnpm run build:core';
       return;
     }
@@ -56,16 +60,19 @@ class CoreBridge {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    this.proc.once('spawn', () => log('core.spawn', { corePid: this.proc.pid }));
     this.proc.stdout.setEncoding('utf8');
     this.proc.stdout.on('data', (chunk) => this.onData(chunk));
     this.proc.stderr.setEncoding('utf8');
     this.proc.stderr.on('data', (chunk) => console.error('[core]', chunk.trim()));
     this.proc.on('error', (err) => {
+      log('core.error', { code: errorCode(err) });
       this.startError = '核心进程启动失败：' + err.message;
       for (const [, p] of this.pending) p.reject(new Error(this.startError));
       this.pending.clear();
     });
     this.proc.on('exit', (code) => {
+      log('core.exit', { code, pending: this.pending.size });
       this.startError = `核心进程退出（code=${code}）`;
       for (const [, p] of this.pending) p.reject(new Error(this.startError));
       this.pending.clear();
@@ -88,6 +95,7 @@ class CoreBridge {
       const waiter = this.pending.get(msg.id);
       if (!waiter) continue;
       this.pending.delete(msg.id);
+      log('core.reply', { id: msg.id, cmd: waiter.cmd, ok: !!msg.ok, durationMs: Math.round(performance.now() - waiter.start) });
       if (msg.ok) waiter.resolve(msg.data);
       else waiter.reject(new Error(msg.error || '核心返回失败'));
     }
@@ -97,7 +105,7 @@ class CoreBridge {
     if (this.startError) return Promise.reject(new Error(this.startError));
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      this.pending.set(id, { resolve, reject, start: performance.now(), cmd: /^[a-z_]{1,48}$/.test(cmd) ? cmd : 'unknown' });
       try {
         this.proc.stdin.write(JSON.stringify({ id, cmd, args }) + '\n');
       } catch (e) {
@@ -298,7 +306,7 @@ app.whenReady().then(() => {
   const metadata = new ModelMetadata(app.getPath('userData'));
   const projectSkills = new ProjectSkills(dataDir);
   ai = new AiService({
-    bridge: core,
+    log, bridge: core,
     projectSkills, beforeMutate: flushEditor,
     metadata,
     confirmDelete: async message => mainWindow && !mainWindow.isDestroyed() && (await dialog.showMessageBox(mainWindow, {
@@ -315,7 +323,11 @@ app.whenReady().then(() => {
 
   const liveNetwork = session.defaultSession;
   ai.setProxy(liveNetwork.fetch.bind(liveNetwork));
-  let networkReady = applyNetworkSettings(liveNetwork, settingsStore.get().network).then(() => null, e => e);
+  async function configureLive(network) {
+    try { await applyNetworkSettings(liveNetwork, network); log('network.configured', { mode: network.mode }); return null; }
+    catch (err) { log('network.error', { mode: network.mode, code: errorCode(err) }); return err; }
+  }
+  let networkReady = configureLive(settingsStore.get().network);
   const probeNetwork = session.fromPartition('miaowa-settings-probe');
   const fetchForDraft = async settings => {
     await applyNetworkSettings(probeNetwork, settings.network);
@@ -346,7 +358,7 @@ app.whenReady().then(() => {
     if (patch?.network) await fetchForDraft(settingsStore.runtime(patch));
     const saved = settingsStore.update(patch || {});
     if (patch?.network) {
-      networkReady = applyNetworkSettings(liveNetwork, saved.network).then(() => null, e => e);
+      networkReady = configureLive(saved.network);
       const error = await networkReady;
       if (error) throw error;
     }
@@ -415,6 +427,7 @@ app.whenReady().then(() => {
       await ai.send({ sessionId, text, context, settings: settingsStore.runtime() });
       return { ok: true };
     } catch (err) {
+      log('agent.send.rejected', { code: errorCode(err) });
       const error = humanizeError(err?.message || String(err));
       return { ok: false, error };
     }
@@ -469,6 +482,7 @@ app.whenReady().then(() => {
     return r.response === 1;
   });
 
+  app.on('render-process-gone', (_event, _wc, details) => log('renderer.gone', { reason: details.reason, exitCode: details.exitCode }));
   createWindow();
 
   app.on('activate', () => {
@@ -487,7 +501,7 @@ app.on('before-quit', event => {
   event.preventDefault();
   closing = true;
   const save = mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCrashed() ? flushEditor() : Promise.resolve();
-  save.then(async()=>{await ai?.disposeAll();core?.dispose();app.quit()}).catch(err=>{
+  save.then(async()=>{await ai?.disposeAll();core?.dispose();log?.('app.quit');await log?.flush();app.quit()}).catch(err=>{
     closing=false; if(mainWindow && !mainWindow.isDestroyed())void dialog.showMessageBox(mainWindow,{type:'warning',message:err.message});
   });
 });

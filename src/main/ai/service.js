@@ -7,6 +7,7 @@ import { Agent } from '@earendil-works/pi-agent-core';
 import { createModelRegistry, resolveApiKey, humanizeError, presetFor } from './provider.js';
 import { createNovelTools, bookOutline } from './tools.js';
 import { openExtensions } from './extensions.js';
+import { createRunTrace, errorCode } from '../diagnostics.js';
 import { getCachedModels } from './discovery.js';
 
 const SYSTEM_PROMPT = `你是妙蛙写作中的中文小说编辑。你的任务是协助作者写作，不替作者决定作品走向。
@@ -34,7 +35,8 @@ function firstReadPayload(payload, api) {
 const MAX_SESSIONS = 12;
 
 export class AiService {
-  constructor({ bridge, onEvent, confirmDelete, metadata, beforeMutate, projectSkills }) {
+  constructor({ bridge, onEvent, confirmDelete, metadata, beforeMutate, projectSkills, log }) {
+    this.log = log;
     this.beforeMutate = beforeMutate;
     this.projectSkills = projectSkills;
     this.bridge = bridge;
@@ -67,20 +69,21 @@ export class AiService {
 
   // Resolve the latest saved selection at the start of each turn. All tool continuations
   // in that turn use the same registry; changing the model does not clear the transcript.
-  bindModel(settings) {
+  bindModel(settings, getTrace) {
     const apiKey = resolveApiKey(settings);
     if (!settings.model.modelId) throw new Error('没有已启用的模型，请先在模型设置中添加并选择。');
     if (!apiKey) throw new Error('还没有配置此接口的 API Key，请先在设置 → 模型里填写。');
     const row = getCachedModels(settings, apiKey)?.models.find(m => m.modelId === settings.model.modelId) || this.metadata?.selected(settings, apiKey);
     const { models, model } = createModelRegistry({ ...settings, modelMetadata: row }, apiKey);
     const streamFn = (selected, context, opts) => models.streamSimple(selected, context, {
-      ...opts, apiKey, maxTokens: Math.min(model.maxTokens, settings.model.maxTokens || 4096), temperature: settings.model.temperature, fetch: this.proxyFetch,
+      ...opts, apiKey, maxTokens: Math.min(model.maxTokens, settings.model.maxTokens || 4096), temperature: settings.model.temperature,
+      fetch: getTrace?.() ? (...args) => getTrace().fetch(this.proxyFetch || globalThis.fetch, ...args) : this.proxyFetch,
     });
     return { model, streamFn, thinkingLevel: settings.model.thinkingLevel || 'off' };
   }
 
   async createSession({ settings, title, bookId = this.currentBookId } = {}) {
-    const { model, streamFn, thinkingLevel } = this.bindModel(settings);
+    const { model, streamFn, thinkingLevel } = this.bindModel(settings, () => session.trace);
     const builtins = createNovelTools({ bridge: this.bridge, bookId, confirmDelete: this.confirmDelete,
       beforeMutate: this.beforeMutate,
       onMutate: (book, change) => this.emit({ type: change?.kind === 'library' ? 'library:changed' : 'book:changed', bookId: book.id }),
@@ -107,6 +110,8 @@ export class AiService {
     });
 
     const session = { id, agent, bookId, tools, extensions, startup, title: title || '', pendingTools };
+    session.proxyMode = settings.network?.mode;
+    this.log?.('session.open', { sessionId: id, tools: tools.length, warnings: extensions.warnings?.length || 0 });
     this.sessions.set(id, session);
     this.attach(session);
 
@@ -121,6 +126,7 @@ export class AiService {
   /** 把 agent 生命周期事件翻成渲染层能直接渲染的形状 */
   attach(session) {
     session.unsubscribe = session.agent.subscribe((event) => {
+      session.trace?.observe(event);
       const base = { sessionId: session.id };
       switch (event.type) {
         case 'agent_start':
@@ -215,7 +221,8 @@ export class AiService {
     if (session.busy) throw new Error('上一条还在生成，先等它结束或点停止。');
     if (context?.book?.id && context.book.id !== session.bookId) throw new Error('作品已切换，请新建会话。');
     if (settings) {
-      const binding = this.bindModel(settings);
+      const binding = this.bindModel(settings, () => session.trace);
+      session.proxyMode = settings.network?.mode;
       session.agent.state.model = binding.model;
       session.agent.state.thinkingLevel = binding.thinkingLevel;
       session.agent.streamFunction = binding.streamFn;
@@ -227,6 +234,7 @@ export class AiService {
     let prompt = composePrompt(text, pointers);
     session.startup.force = !!session.bookId && !session.startup.read;
     session.busy = true;
+    if (this.log) session.trace = createRunTrace(this.log, sessionId, session.agent.state.model.api, session.proxyMode);
     this.emit({ sessionId, type: 'user', text: text || '', context: pointers });
 
     try {
@@ -238,8 +246,11 @@ export class AiService {
       }
       await session.agent.prompt(prompt);
     } catch (err) {
+      session.trace?.mark('agent.error', { code: errorCode(err) });
       this.emit({ sessionId, type: 'assistant:error', error: humanizeError(err?.message || String(err)) });
     } finally {
+      session.trace?.mark('agent.idle');
+      session.trace = null;
       session.busy = false;
       this.emit({ sessionId, type: 'idle' });
     }
@@ -250,6 +261,7 @@ export class AiService {
     if (!s) return false;
     try {
       s.agent.abort();
+      s.trace?.mark('agent.abort.request');
       return true;
     } catch {
       return false;
@@ -280,6 +292,7 @@ export class AiService {
     } catch {
       /* ignore */
     }
+    this.log?.('session.dispose', { sessionId, busy: !!s.busy });
     this.sessions.delete(sessionId);
     await s.extensions.close();
     return true;
