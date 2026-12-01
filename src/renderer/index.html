@@ -61,7 +61,7 @@
         </label>
 
         <div class="shelf-actions">
-          <button class="btn-line2" id="btn-import">导入稿件</button>
+          <button class="btn-line2" id="btn-import" data-i18n="settings.nav.data">数据迁移</button>
           <button class="btn-dark" id="btn-new">新建作品</button>
         </div>
       </div>
@@ -163,8 +163,9 @@
 
             <div class="right">
               <div class="pill icon-pill">
-                <button type="button" class="pill-btn" id="btn-chapter-history" aria-label="章节版本历史" title="章节版本历史">历史</button>
-                <button type="button" class="pill-btn" id="btn-project-settings" aria-label="本书设置" title="本书设置：启用技能">本书</button>
+                <button type="button" class="pill-btn" id="btn-chapter-history" aria-label="章节版本历史" title="章节版本历史">
+                  <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5v5h5M3.7 9a8.5 8.5 0 1 1 .5 7M12 7v5l3.4 2"/></svg>
+                </button>
                 <button class="pill-btn" id="btn-review" title="AI 审核">
                   <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3">
                     <path d="M2.5 7.2 5.4 10l6-6.4"/>
@@ -281,14 +282,21 @@
 <div class="focus-hint">Ctrl+\ 退出专注</div>
 <div class="toast" id="toast"></div>
 
+<svg aria-hidden="true" width="0" height="0" style="position:absolute"><symbol id="icon-settings" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"><path d="m9.7 3-.6 2.3-1.8 1L5 5.7 2.8 9.5l1.7 1.7v1.7l-1.7 1.7L5 18.4l2.3-.6 1.8 1 .6 2.2h4.6l.6-2.2 1.8-1 2.3.6 2.2-3.8-1.7-1.7v-1.7l1.7-1.7L19 5.7l-2.3.6-1.8-1-.6-2.3z"/><circle cx="12" cy="12" r="3.2"/></symbol></svg>
 <script src="./i18n.js"></script>
 <script src="./model-profiles-ui.js"></script>
+<script src="./library-settings.js"></script>
+<script src="./extension-settings.js"></script>
 <script src="./settings.js"></script>
 <script src="./onboarding.js"></script>
+<script src="../../node_modules/marked/lib/marked.umd.js"></script>
+<script src="./chat-markdown.js"></script>
 <script src="./ai-panel.js"></script>
 <script src="./model-picker.js"></script>
 <script src="./inline-composer.js"></script>
+<script src="./chapter-diff.js"></script>
 <script src="./editor-tools.js"></script>
+<script src="./nav-context.js"></script>
 <script src="./app.js"></script>
 </body>
 </html>

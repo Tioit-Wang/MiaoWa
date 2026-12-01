@@ -142,10 +142,11 @@ fn write_atomic(path: &Path, value: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|e| format!("序列化失败: {e}"))?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, text).map_err(|e| format!("写入失败: {e}"))?;
-    if path.exists() {
-        fs::remove_file(path).ok();
-    }
-    fs::rename(&tmp, path).map_err(|e| format!("落盘失败: {e}"))
+    // Export first flushes the open editor. A failed replacement must not unlink its old book.
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("落盘失败: {e}")
+    })
 }
 
 /// 正文说到底是含 HTML 标签的一串字符。字数按「去掉标签、去掉空白后的字符数」算，
@@ -342,8 +343,37 @@ fn write_book_with_versions(
     Ok(())
 }
 
+/// `list_books` intentionally skips damaged files. Restore must fail closed instead:
+/// even a deleted book or an unreadable/orphaned history is existing library data.
+fn check_import_target(data: &Path) -> Result<Value, String> {
+    let inspect = |path: &Path, directory: bool| -> Result<bool, String> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("无法检查目标库：{e}")),
+        };
+        if meta.file_type().is_symlink() || (directory && !meta.is_dir()) {
+            return Err("目标库包含非普通目录或链接，不能导入".into());
+        }
+        Ok(true)
+    };
+    inspect(data, true)?;
+    for name in ["books", "snapshots", "book-versions", "trash"] {
+        let dir = data.join(name);
+        if inspect(&dir, true)? && fs::read_dir(&dir).map_err(|e| e.to_string())?.next().is_some() {
+            return Err(format!("目标库不干净：{name} 中已有数据，请使用新的空书库"));
+        }
+    }
+    let skills = data.join("skills");
+    if inspect(&skills, true)? && inspect(&skills.join(".enabled.json"), false)? {
+        return Err("目标库已有按书技能清单，请使用新的空书库".into());
+    }
+    Ok(json!({"clean": true}))
+}
+
 fn handle(data: &Path, cmd: &str, args: &Value) -> Result<Value, String> {
     match cmd {
+        "backup_check_clean" => check_import_target(data),
         "ping" => Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "dataDir": data.display().to_string(),

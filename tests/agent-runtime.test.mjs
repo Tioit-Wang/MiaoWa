@@ -40,11 +40,16 @@ test('settings survive restart, redact keys, scope draft credentials and reject 
   assert.equal(saved.model.apiKey, '');
   assert.equal(saved.model.apiKeySet, true);
   assert.doesNotMatch(await fs.readFile(path.join(dir, 'settings.json'), 'utf8'), /fixture-key/);
+  assert.equal(Object.hasOwn(saved, 'skills'), false);
+  // Malformed legacy paths on disk must not reset the other settings on startup.
+  const disk = JSON.parse(await fs.readFile(store.file, 'utf8'));
+  await fs.writeFile(store.file, JSON.stringify({ ...disk, skills: 'obsolete' }));
   const restarted = new SettingsStore(dir);
   assert.deepEqual(restarted.get(), saved);
   assert.equal(restarted.runtime({ model: { apiKey: '' } }).model.apiKey, 'fixture-key');
   assert.equal(restarted.runtime({ model: { baseUrl: 'https://other.test/v1' } }).model.apiKey, '');
-  assert.throws(() => restarted.update({ skills: ['relative-path'] }));
+  assert.deepEqual(restarted.update({ skills: ['relative-path'] }), saved);
+  assert.throws(() => restarted.update({ skills: 'obsolete', mcpServers: [] }), /mcpServers/);
   assert.deepEqual(new SettingsStore(dir).get(), saved);
 });
 
@@ -161,10 +166,11 @@ test('an Agent exposes configured skill and MCP tools and sends both results bac
     } else completion(res, body.model, { content: 'done' });
   });
   const settings = config(url);
-  settings.skills = [path.resolve('tests/fixtures/skills')];
   settings.mcpServers = { notes: { command: process.execPath, args: [path.resolve('tests/fixtures/mcp-stdio-server.mjs')] } };
   const dir=await fs.mkdtemp(path.join(process.env.PI_SCRATCH_DIR||os.tmpdir(),'mw-project-skill-'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
-  const projectSkills=new ProjectSkills(dir); projectSkills.set('test-book',['writing-style'],settings.skills);
+  const projectSkills = new ProjectSkills(dir);
+  await fs.cp(path.resolve('tests/fixtures/skills'), projectSkills.dir, { recursive: true });
+  projectSkills.set('test-book', ['writing-style']);
   const ai = new AiService({projectSkills,bridge:{async invoke(){return {id:'test-book',title:'Test',chapters:[],roles:[],lore:[]}}}});
   t.after(() => ai.disposeAll());
   const {id} = await ai.createSession({settings,bookId:'test-book'});
@@ -175,6 +181,88 @@ test('an Agent exposes configured skill and MCP tools and sends both results bac
   const outputs = JSON.stringify(requests[2].messages.filter(m => m.role === 'tool'));
   assert.match(outputs, /写作口吻规范/);
   assert.match(outputs, /echo:continuity/);
+});
+
+test('explicit-only skill: leading Pi command and UI references inject bounded user context, never system or tool access', async t => {
+  const dir = await fs.mkdtemp(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'mw-explicit-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const store = ProjectSkills(dir);
+  await fs.cp(path.resolve('tests/fixtures/skills'), store.dir, { recursive: true });
+  const file = path.join(store.dir, 'internal-notes', 'SKILL.md');
+  await fs.appendFile(file, '字'.repeat(24000) + 'TRUNCATED-TAIL');
+  // Only explicitly callable skills are enabled. There is no skill_read tool for the service to reuse.
+  store.set('book', ['internal-notes']);
+  const requests = [];
+  const url = await endpoint(t, async (req, res) => {
+    req.setEncoding('utf8'); // a multibyte skill may cross HTTP chunk boundaries
+    let raw = ''; for await (const c of req) raw += c;
+    const body = JSON.parse(raw); requests.push(body);
+    if (body.tool_choice?.function?.name === 'novel_outline') {
+      completion(res, body.model, { tool_calls: [{ index:0, id:'outline', type:'function', function:{name:'novel_outline', arguments:'{}'} }] }, 'tool_calls');
+    } else completion(res, body.model, { content: 'ok' });
+  });
+  const ai = new AiService({ projectSkills: store, bridge: { async invoke() { return { id:'book', chapters:[], roles:[], lore:[] }; } } });
+  t.after(() => ai.disposeAll());
+  const settings = config(url);
+  const { id: sessionId } = await ai.createSession({ bookId:'book', settings });
+  const ref = { kind:'skill', id:'internal-notes', label:'备忘', bookId:'book' };
+  const send = (text, context) => ai.send({ sessionId, text, context });
+  const latestUser = () => {
+    const content = requests.at(-1).messages.filter(m => m.role === 'user').at(-1).content;
+    return Array.isArray(content) ? content.map(part => part.text).join('') : content;
+  };
+  await send('示例：\n/skill:internal-notes （不要调用）');
+  assert.ok(!latestUser().includes('# 内部备忘'));
+  await send('/skill:internal-notes 分两步\n写结论');
+  assert.match(latestUser(), /分两步\n写结论/);
+  assert.match(latestUser(), /# 内部备忘/);
+  const body = latestUser().split('[用户主动调用的写作技能 internal-notes]\n').at(-1);
+  assert.ok(Buffer.byteLength(body) <= 64 * 1024);
+  assert.match(body, /已截断/); assert.doesNotMatch(body, /TRUNCATED-TAIL|�/);
+  await send('单独用引用', { refs:[ref] });
+  assert.match(latestUser(), /# 内部备忘/);
+  await send('/skill:internal-notes 去重', { segments:[{text:'/skill:internal-notes 去重 '}, {ref}, {ref}, {text:' 尾部参数'}] });
+  assert.equal(latestUser().split('# 内部备忘').length - 1, 1);
+  assert.match(latestUser(), /去重 .*尾部参数/);
+  for (const request of requests) {
+    assert.doesNotMatch(request.messages[0].content, /internal-notes|内部备忘/);
+    assert.ok(!request.tools.some(t => ['skill_read','skill_create'].includes(t.function.name)));
+  }
+  const before = requests.length;
+  await assert.rejects(send('/skill:missing 需求'), /不可用/);
+  await assert.rejects(send('/skill:../escape'), /技能名/);
+  await assert.rejects(send('/skill:'), /技能名/);
+  await assert.rejects(send('跨书', { refs:[{...ref, bookId:'other'}] }), /引用不属于/);
+  store.set('book', []);
+  await assert.rejects(send('/skill:internal-notes'), /不可用/);
+  await assert.rejects(send('已禁用', { refs:[ref] }), /不可用/);
+  assert.equal(requests.length, before);
+});
+
+test('a visibility change during a tool continuation removes stale system metadata and tool capabilities', async t => {
+  const dir = await fs.mkdtemp(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'mw-skill-visibility-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const store = ProjectSkills(dir);
+  store.set('book', ['create-skill']);
+  const file = path.join(store.dir, 'create-skill', 'SKILL.md');
+  const requests = [];
+  const url = await endpoint(t, async (req, res) => {
+    let raw = ''; for await (const c of req) raw += c;
+    const body = JSON.parse(raw); requests.push(body);
+    if (requests.length === 1) {
+      await fs.writeFile(file, (await fs.readFile(file, 'utf8')).replace('name: create-skill','disable-model-invocation: true\nname: create-skill'));
+      completion(res, body.model, { tool_calls: [{ index:0, id:'outline', type:'function', function:{name:'novel_outline',arguments:'{}'} }] }, 'tool_calls');
+    } else completion(res, body.model, { content:'ok' });
+  });
+  const ai = new AiService({ projectSkills:store, bridge:{ async invoke() {return {id:'book',chapters:[],roles:[],lore:[]};} } });
+  t.after(() => ai.disposeAll());
+  const { id:sessionId } = await ai.createSession({ bookId:'book', settings:config(url) });
+  await ai.send({ sessionId, text:'help', settings:config(url) });
+  assert.equal(requests.length, 2);
+  assert.match(requests[0].messages[0].content, /create-skill/);
+  assert.ok(requests[0].tools.some(t => t.function.name === 'skill_create'));
+  assert.doesNotMatch(requests[1].messages[0].content, /create-skill/);
+  assert.ok(!requests[1].tools.some(t => ['skill_create','skill_read'].includes(t.function.name)));
 });
 
 test('inline references preserve order without putting chapter contents into the prompt',async()=>{
@@ -190,4 +278,80 @@ test('editor activity clock pauses after exactly thirty idle seconds and resumes
   vm.runInNewContext(await fs.readFile(new URL('../src/renderer/editor-tools.js',import.meta.url),'utf8'),ctx);
   const c=ctx.window.MW_EDITOR_TOOLS;c.clockBook('one');c.input(now);now+=10000;c.input(now);now+=50000;assert.equal(c.clockTick(now),false);assert.match(meter.title,/40 秒.*暂停/);
   c.input(now);now+=5000;assert.equal(c.clockTick(now),true);assert.match(meter.title,/45 秒/);c.clockBook('two');assert.match(meter.title,/0 秒/);c.clockBook('one');assert.match(meter.title,/45 秒/);
+});
+
+// Hold the actual HTTP response open until the UI-facing preview arrives: a preview
+// reconstructed from the completed tool call cannot pass this test.
+test('live SDK tool input precedes execution and keeps interleaved calls separate', {timeout: 8000}, async t => {
+  const firstPreview = Promise.withResolvers(), secondPreview = Promise.withResolvers();
+  let n = 0, response;
+  const chunk = (delta, finish_reason = null) => response.write('data: ' + JSON.stringify({
+    id:'stream', model:'first', choices:[{index:0, delta, finish_reason}]
+  }) + '\n\n');
+  const call = (index, name, args, id) => ({index, id, type:'function', function:{name, arguments:args}});
+  const url = await endpoint(t, (_req, res) => {
+    if (++n > 1) return completion(res,'first',{content:'done'});
+    response = res; res.writeHead(200, {'content-type':'text/event-stream'});
+    chunk({role:'assistant', reasoning_content:'查看章节。'});
+    chunk({tool_calls:[call(0,'chapter_append','{"chapter":"c1","content":"第一行') ]});
+  });
+  const events = [];
+  const ai = new AiService({bridge:{async invoke(){throw new Error('unbound book')}}, onEvent: e => {
+    events.push(e);
+    if (e.type !== 'tool:input') return;
+    if (e.preview.excerpt === '第一行') firstPreview.resolve(e);
+    if (e.preview.excerpt === '第一行\r\n第二行') secondPreview.resolve(e);
+  }});
+  t.after(() => ai.disposeAll());
+  const {id} = await ai.createSession({settings:config(url)}), sending = ai.send({sessionId:id,text:'test'});
+  const first = await firstPreview.promise;
+  assert.equal(first.preview.lines, 1);
+  assert.equal(first.toolCallId, ''); // ID arrives after the first arguments
+  chunk({tool_calls:[call(1,'chapter_read','{"chapter":"c2"}','read'),call(0,undefined,'\\r\\n第二行','append')]});
+  const second = await secondPreview.promise;
+  assert.equal(first.streamKey, second.streamKey);
+  assert.deepEqual(second.preview, {target:'章节 · c1',area:'正文',lines:2,excerpt:'第一行\r\n第二行'});
+  const read = events.find(e => e.preview?.target === '章节 · c2');
+  assert.notEqual(read.streamKey, second.streamKey); assert.equal(read.preview.lines, undefined);
+  assert.ok(!events.some(e => e.type === 'tool:start'));
+  chunk({tool_calls:[call(0,undefined,'"}')]}); chunk({},'tool_calls'); response.end('data: [DONE]\n\n');
+  await sending;
+  for (const e of [second,read]) {
+    assert.ok(events.find(x => x.type === 'tool:input' && x.ready && x.streamKey === e.streamKey));
+    assert.deepEqual(events.filter(x => x.type === 'tool:start' && x.streamKey === e.streamKey).map(x => x.preview),[e.preview]);
+    assert.equal(events.find(x => x.type === 'tool:end' && x.streamKey === e.streamKey).isError,true);
+  }
+  assert.deepEqual(events.filter(e => e.type.startsWith('assistant:thinking')).map(e => e.type),
+    ['assistant:thinking:start','assistant:thinking','assistant:thinking:end']);
+});
+
+test('aborting a partial tool stream never reports execution or a successful edit', {timeout:8000}, async t => {
+  const url = await endpoint(t, (_req, res) => {
+    res.writeHead(200, {'content-type':'text/event-stream'});
+    const delta = {role:'assistant', tool_calls:[{index:0,id:'aborted',function:{name:'chapter_create',arguments:'{"title":"新章","content":"未完'}}]};
+    res.write('data: '+JSON.stringify({id:'s',model:'first',choices:[{index:0,delta,finish_reason:null}]})+'\n\n');
+  });
+  const input = Promise.withResolvers(), events = [];
+  const ai = new AiService({bridge:{async invoke(){throw new Error('unexpected execution')}},onEvent:e=>{
+    events.push(e); if (e.preview?.excerpt === '未完') input.resolve();
+  }});
+  t.after(() => ai.disposeAll());
+  const {id} = await ai.createSession({settings:config(url)}), sending = ai.send({sessionId:id,text:'test'});
+  await input.promise; await ai.abort(id); await sending;
+  assert.ok(!events.some(e => e.type === 'tool:start' || e.type === 'tool:end'));
+  assert.ok(events.some(e => e.type === 'assistant:error' && e.aborted));
+  assert.equal(events.at(-1).type,'idle');
+});
+
+test('final-only messages expose final blocks and the execution-only fallback supplies a bounded preview', () => {
+  const events = [], ai = new AiService({bridge:{invoke(){}},onEvent:e=>events.push(e)});
+  let emit; ai.attach({id:'session', tools:[], startup:{}, pendingTools:new Map(),agent:{subscribe(fn){emit=fn}}});
+  emit({type:'message_start',message:{role:'assistant'}});
+  emit({type:'message_end',message:{role:'assistant',content:[{type:'thinking',thinking:'plan'},{type:'text',text:'done'}]}});
+  const args = {chapter:'selected',content:'古'.repeat(4096)+'\n新\n'};
+  emit({type:'tool_execution_start',toolName:'chapter_write',toolCallId:'id',args});
+  assert.deepEqual(events.map(e=>e.type),['assistant:start','assistant:thinking:end','assistant:delta','assistant:end','tool:start']);
+  const {preview} = events.at(-1);
+  assert.equal(preview.lines,2); assert.match(preview.target,/selected/); assert.ok(preview.excerpt.length <= 241);
+  assert.ok(!JSON.stringify(events).includes(args.content));
 });

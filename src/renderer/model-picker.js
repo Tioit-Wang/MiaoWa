@@ -51,7 +51,9 @@
     if (saving) return;
     saving = true;
     try {
+      const notify = window.MW_AI?.prepareSwitchNotice?.(settings());
       const saved = await window.miaowa.settings.set(patch);
+      notify?.(saved);
       window.MW_SETTINGS.setSaved(saved); window.MW_APPLY_SETTINGS?.(saved); sync();
       if (dismiss) { close(); trigger.focus(); }
     } catch (err) { window.MW_TOAST?.('切换失败：' + err.message); }

@@ -58,7 +58,6 @@ export const DEFAULT_SETTINGS = {
   fontSize: 17,
   lineHeight: 1.9,
   locale: 'zh-CN',
-  skills: [],
   mcpServers: {},
   model: {
     providerId: 'deepseek',

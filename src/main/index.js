@@ -1,5 +1,4 @@
 import { app, BrowserWindow, ipcMain, dialog, session, shell } from 'electron';
-import { createDiagnostics, errorCode } from './diagnostics.js';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -11,10 +10,10 @@ import { testConnection, humanizeError } from './ai/provider.js';
 import { applyNetworkSettings, testProxy } from './net.js';
 import { discoverModels } from './ai/discovery.js';
 import { ModelMetadata } from './ai/model-metadata.js';
+import {exportZip, importZip} from './backup.js';
+import { AiSessionStore } from './ai/session-store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const log = createDiagnostics(path.join(app.getPath('userData'), 'logs'));
-app.once('ready', () => log('app.ready', { version: app.getVersion(), electron: process.versions.electron, chrome: process.versions.chrome }));
 const isDev = !app.isPackaged;
 
 /** 数据目录：默认放在 userData 下的 workspace，可用 --data-dir 覆盖（便携模式） */
@@ -51,7 +50,6 @@ class CoreBridge {
 
   start() {
     if (!this.bin) {
-      log('core.missing');
       this.startError = '未找到 miaowa-core 可执行文件，请先运行 pnpm run build:core';
       return;
     }
@@ -60,19 +58,16 @@ class CoreBridge {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
-    this.proc.once('spawn', () => log('core.spawn', { corePid: this.proc.pid }));
     this.proc.stdout.setEncoding('utf8');
     this.proc.stdout.on('data', (chunk) => this.onData(chunk));
     this.proc.stderr.setEncoding('utf8');
     this.proc.stderr.on('data', (chunk) => console.error('[core]', chunk.trim()));
     this.proc.on('error', (err) => {
-      log('core.error', { code: errorCode(err) });
       this.startError = '核心进程启动失败：' + err.message;
       for (const [, p] of this.pending) p.reject(new Error(this.startError));
       this.pending.clear();
     });
     this.proc.on('exit', (code) => {
-      log('core.exit', { code, pending: this.pending.size });
       this.startError = `核心进程退出（code=${code}）`;
       for (const [, p] of this.pending) p.reject(new Error(this.startError));
       this.pending.clear();
@@ -95,17 +90,17 @@ class CoreBridge {
       const waiter = this.pending.get(msg.id);
       if (!waiter) continue;
       this.pending.delete(msg.id);
-      log('core.reply', { id: msg.id, cmd: waiter.cmd, ok: !!msg.ok, durationMs: Math.round(performance.now() - waiter.start) });
       if (msg.ok) waiter.resolve(msg.data);
       else waiter.reject(new Error(msg.error || '核心返回失败'));
     }
   }
 
   invoke(cmd, args = {}) {
+    if (this.backupLocked && cmd !== 'backup_check_clean' && cmd !== 'ping') return Promise.reject(new Error('书库备份中，请稍后再试'));
     if (this.startError) return Promise.reject(new Error(this.startError));
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, start: performance.now(), cmd: /^[a-z_]{1,48}$/.test(cmd) ? cmd : 'unknown' });
+      this.pending.set(id, { resolve, reject });
       try {
         this.proc.stdin.write(JSON.stringify({ id, cmd, args }) + '\n');
       } catch (e) {
@@ -233,10 +228,11 @@ function createWindow() {
           await new Promise((s) => setTimeout(s, 150));
           r.liveTheme = document.documentElement.getAttribute('data-theme');
 
-          // 取消：应回滚
+          // 取消不回滚已自动保存的外观。
           document.querySelector('.st-dialog [data-act="cancel"]')?.click();
           await new Promise((s) => setTimeout(s, 250));
           r.afterCancel = document.documentElement.getAttribute('data-theme');
+          r.themePersisted = (await window.miaowa.settings.get()).theme === r.afterCancel;
           r.settingsClosed = !document.querySelector('.st-dialog');
 
           // 语言切换
@@ -297,7 +293,7 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
-  const dataDir = resolveDataDir();
+  const dataDir = path.resolve(resolveDataDir());
   core = new CoreBridge(resolveCoreBin(), dataDir);
 
   // 设置与 AI 运行时。settings.json 放在 userData 下（与 workspace 同级），
@@ -305,10 +301,10 @@ app.whenReady().then(() => {
   const settingsStore = new SettingsStore(path.join(app.getPath('userData')));
   const metadata = new ModelMetadata(app.getPath('userData'));
   const projectSkills = new ProjectSkills(dataDir);
+  const sessionStore = new AiSessionStore(path.join(app.getPath('userData'), 'agent-history'));
   ai = new AiService({
-    log, bridge: core,
-    projectSkills, beforeMutate: flushEditor,
-    metadata,
+    bridge: core,
+    projectSkills, sessionStore, beforeMutate: flushEditor,
     confirmDelete: async message => mainWindow && !mainWindow.isDestroyed() && (await dialog.showMessageBox(mainWindow, {
       type: 'warning', title: '确认 AI 删除', message, buttons: ['取消', '删除'], defaultId: 0, cancelId: 0,
     })).response === 1,
@@ -323,16 +319,56 @@ app.whenReady().then(() => {
 
   const liveNetwork = session.defaultSession;
   ai.setProxy(liveNetwork.fetch.bind(liveNetwork));
-  async function configureLive(network) {
-    try { await applyNetworkSettings(liveNetwork, network); log('network.configured', { mode: network.mode }); return null; }
-    catch (err) { log('network.error', { mode: network.mode, code: errorCode(err) }); return err; }
-  }
-  let networkReady = configureLive(settingsStore.get().network);
+  let networkReady = applyNetworkSettings(liveNetwork, settingsStore.get().network).then(() => null, e => e);
   const probeNetwork = session.fromPartition('miaowa-settings-probe');
   const fetchForDraft = async settings => {
     await applyNetworkSettings(probeNetwork, settings.network);
     return probeNetwork.fetch.bind(probeNetwork);
   };
+
+  let backupBusy = false;
+  const canceled = {ok:false,canceled:true};
+  const filters = [{name:'妙蛙写作 ZIP',extensions:['zip']}];
+  const warn = async (message,detail,button) => (await dialog.showMessageBox(mainWindow,{
+    type:'warning',message,detail,buttons:['取消',button],defaultId:0,cancelId:0,
+  })).response === 1;
+  function backupHandler(channel, run) {
+    ipcMain.handle(channel,async (event,options) => {
+      if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame || backupBusy) return {ok:false,error:'备份不可用或正在进行中'};
+      backupBusy = true;
+      try { return await run(options); }
+      catch (err) { return {ok:false,error:err?.message || '备份失败'}; }
+      finally { core.backupLocked = false; backupBusy = false; }
+    });
+  }
+  async function lockLibrary() {
+    await flushEditor();
+    core.backupLocked = true;
+    await core.invoke('ping'); // sidecar processes lines sequentially: drain earlier writes
+  }
+  const backupArgs = {dataDir,store:settingsStore,appVersion:app.getVersion()};
+  backupHandler('backup:export',async ({includeSettings = false} = {}) => {
+    if (includeSettings && !await warn('导出含配置的未加密 ZIP？','包含模型接口地址和模型名，以及历史和回收站稿件。不含 API Key、代理、MCP 或本机技能文件。请妥善保存。','继续导出')) return canceled;
+    const picked = await dialog.showSaveDialog(mainWindow,{filters,defaultPath:'MiaoWa-library.zip'});
+    if (picked.canceled || !picked.filePath) return canceled;
+    await lockLibrary();
+    return exportZip({...backupArgs,file:picked.filePath,includeSettings});
+  });
+  backupHandler('backup:import',async () => {
+    const checkClean = () => core.invoke('backup_check_clean');
+    await checkClean();
+    const picked = await dialog.showOpenDialog(mainWindow,{filters,properties:['openFile']});
+    if (picked.canceled || !picked.filePaths.length) return canceled;
+    await lockLibrary();
+    const result = await importZip({...backupArgs,file:picked.filePaths[0],checkClean,confirm: async info => {
+      const detail = `来源版本 ${info.appVersion}；将新增 ${info.bookCount} 本在架作品，并恢复历史、回收站和按书启用的技能名。只导入可信文件。` +
+        (info.includeSettings ? '将覆盖本机外观、模型服务商与当前模型；本机密钥、代理、MCP 与已安装的技能文件保留。' : '本机配置不会改变。');
+      return warn('导入书库备份？',detail,'确认导入');
+    }});
+    // Never discard an in-memory conversation on a canceled/failed import.
+    if (result.ok) await ai.disposeAll().catch(()=>console.warn('导入后清理 AI 会话失败'));
+    return result;
+  });
 
   ipcMain.handle('core:invoke', async (_e, { cmd, args }) => {
     try {
@@ -345,10 +381,16 @@ app.whenReady().then(() => {
 
   /* ---------------- 设置 ---------------- */
   ipcMain.handle('settings:get', () => settingsStore.get());
-  ipcMain.handle('project-skills:list', async (_e, {bookId}) => projectSkills.list(bookId, settingsStore.get().skills));
+  ipcMain.handle('project-skills:list', (_e, {bookId}) => projectSkills.list(bookId));
+  ipcMain.handle('project-skills:openDirectory', async (event) => {
+    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) throw new Error('无法打开技能目录');
+    const error = await shell.openPath(projectSkills.ensureLocal());
+    if (error) throw new Error(`无法打开技能目录：${error}`);
+  });
   ipcMain.handle('project-skills:set', async (_e, {bookId,names}) => {
     await core.invoke('read_book', {id:bookId});
-    const result = await projectSkills.set(bookId, names, settingsStore.get().skills);
+    if (core.backupLocked) throw new Error('书库备份中，请稍后再试');
+    const result = projectSkills.set(bookId, names);
     ai.invalidateProject(bookId);
     return result;
   });
@@ -356,9 +398,10 @@ app.whenReady().then(() => {
   ipcMain.handle('settings:set', async (_e, { patch }) => {
     // Validate the network draft before persisting it, so an invalid URL cannot break next startup.
     if (patch?.network) await fetchForDraft(settingsStore.runtime(patch));
+    if (core.backupLocked) throw new Error('书库备份中，请稍后再试');
     const saved = settingsStore.update(patch || {});
     if (patch?.network) {
-      networkReady = configureLive(saved.network);
+      networkReady = applyNetworkSettings(liveNetwork, saved.network).then(() => null, e => e);
       const error = await networkReady;
       if (error) throw error;
     }
@@ -403,6 +446,7 @@ app.whenReady().then(() => {
     try {
       const error = await networkReady;
       if (error) throw error;
+      if (core.backupLocked) throw new Error('书库备份中，请稍后再试');
       const session = await ai.createSession({ settings: settingsStore.runtime(), title, bookId });
       return { ok: true, session };
     } catch (err) {
@@ -410,7 +454,30 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('ai:session:delete', async (_e, { sessionId } = {}) => ({ ok: await ai.dispose(sessionId) }));
+  const agentSender = e => e.sender===mainWindow?.webContents && e.senderFrame===e.sender.mainFrame;
+  ipcMain.handle('ai:session:list',async(e,{bookId}={})=>{
+    if(!agentSender(e)||typeof bookId!=='string'||!bookId)throw new Error('请先打开本书。');
+    return {ok:true,sessions:ai.listSessions(bookId)};
+  });
+  ipcMain.handle('ai:session:restore',async(e,{sessionId,bookId}={})=>{
+    try{
+      if(!agentSender(e)||typeof bookId!=='string'||!bookId)throw new Error('请先打开本书。');
+      const session=await ai.resumeSession(sessionId,{settings:settingsStore.runtime(),bookId});
+      return {ok:true,session};
+    }catch(err){return {ok:false,error:humanizeError(err?.message||String(err))};}
+  });
+  ipcMain.handle('ai:session:forget',async(e,{sessionId,bookId}={})=>{
+    if(!agentSender(e))throw new Error('不允许的 Agent 历史操作。');
+    return {ok:await ai.forgetSession(sessionId,bookId)};
+  });
+  ipcMain.handle('ai:session:close-book',async(e,{bookId}={})=>{
+    if(!agentSender(e))throw new Error('不允许的 Agent 会话操作。');
+    await ai.closeBookSessions(bookId);return {ok:true};
+  });
+  ipcMain.handle('ai:session:update',async(e,{sessionId,bookId,patch}={})=>{
+    if(!agentSender(e)||typeof sessionId!=='string'||typeof bookId!=='string')throw new Error('不允许的 Agent 历史更新。');
+    return {ok:ai.sessionStore.update(sessionId,bookId,patch||{})};
+  });
 
   ipcMain.handle('ai:session:history', async (_e, { sessionId } = {}) => ({
     ok: true,
@@ -427,7 +494,6 @@ app.whenReady().then(() => {
       await ai.send({ sessionId, text, context, settings: settingsStore.runtime() });
       return { ok: true };
     } catch (err) {
-      log('agent.send.rejected', { code: errorCode(err) });
       const error = humanizeError(err?.message || String(err));
       return { ok: false, error };
     }
@@ -482,12 +548,8 @@ app.whenReady().then(() => {
     return r.response === 1;
   });
 
-  app.on('render-process-gone', (_event, _wc, details) => log('renderer.gone', { reason: details.reason, exitCode: details.exitCode }));
   createWindow();
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
-  });
 });
 
 app.on('window-all-closed', () => {
@@ -501,7 +563,7 @@ app.on('before-quit', event => {
   event.preventDefault();
   closing = true;
   const save = mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCrashed() ? flushEditor() : Promise.resolve();
-  save.then(async()=>{await ai?.disposeAll();core?.dispose();log?.('app.quit');await log?.flush();app.quit()}).catch(err=>{
+  save.then(async()=>{await ai?.shutdown();core?.dispose();app.quit()}).catch(err=>{
     closing=false; if(mainWindow && !mainWindow.isDestroyed())void dialog.showMessageBox(mainWindow,{type:'warning',message:err.message});
   });
 });

@@ -1,7 +1,6 @@
 /* ============================================================
    妙蛙写作 · 扩展（本地技能 + MCP 服务）
-   主进程专用。刻意保持自包含：只读 settings 里的 skills / mcpServers
-   两个字段，不 import settings.js（避免 settings → ai → settings 循环）。
+   主进程专用：只从设置读取 mcpServers，不 import settings.js。
 
    几条硬规矩：
    - 配置是信任边界：结构不对就抛错，不做「尽力猜」。
@@ -10,11 +9,10 @@
    - 每个服务都有有限超时；连接失败的只跳过它自己，不拖垮整个会话。
    - 会话关闭时回收所有客户端；close() 可重复调用。
    - 技能默认全部禁用：只注册「本书启用清单」里明确列出的技能 + skill_read。
-     全局 settings.skills 只是额外发现目录，不代表启用；未指定作品时没有任何技能。
+     技能只来自固定的本地技能库；未指定作品时没有任何技能。
      技能只通过「已启用且已发现的名字」读取，不暴露通用文件 / shell 能力。
      新建技能（skill_create）仅当本书启用 create-skill 时才提供，且不自动启用。
    ============================================================ */
-import fs from 'node:fs';
 import path from 'node:path';
 import { defineTool } from '@earendil-works/pi-coding-agent';
 import { CREATE_SKILL_NAME } from './project-skills.js';
@@ -37,8 +35,6 @@ const MAX_TIMEOUT_MS = 120000;
 const MIN_TIMEOUT_MS = 1000;
 /** 建立连接本身的超时，独立于单次请求超时 */
 const CONNECT_TIMEOUT_MS = 15000;
-/** skill_read 一次最多吐多少字，技能文件一般很小 */
-const SKILL_MAX_BYTES = 64 * 1024;
 
 /* ------------------------------------------------------------
    环境变量替换：${NAME} 从宿主环境读，$$ 转义成 $
@@ -132,32 +128,15 @@ function extensionInput(raw) {
 /**
  * 校验设置里的扩展配置，结构非法直接抛错。
  *
- * - skills：本地「绝对目录」数组（也接受单个 .md 文件），去重保序
+ * - 旧版 skills 字段不再参与配置，不验证也不使用。
  * - mcpServers：名字 → 服务条目，逐条过 pi-mcp 的 validateMcpServerConfig；
  *   额外拦掉命名空间冲突（`a-b` 与 `a_b` 会映射到同一组工具名）
  *
- * @param {{skills?: unknown, mcpServers?: unknown}} [input]
- * @returns {{skills: string[], mcpServers: Record<string, object>}}
+ * @param {{mcpServers?: unknown}} [input]
+ * @returns {{mcpServers: Record<string, object>}}
  */
 export function validateExtensions(input = {}) {
   const raw = extensionInput(input);
-
-  const rawSkills = raw.skills === undefined ? [] : raw.skills;
-  if (!Array.isArray(rawSkills)) throw new Error('skills 必须是数组');
-  if (rawSkills.length > 200) throw new Error('skills 最多 200 项');
-
-  const skills = [];
-  const seenSkill = new Set();
-  for (const entry of rawSkills) {
-    if (typeof entry !== 'string') throw new Error('skills 的每一项都必须是字符串路径');
-    const value = entry.trim();
-    if (!value) continue;
-    if (!path.isAbsolute(value)) throw new Error(`技能目录必须是绝对路径：${value}`);
-    const key = path.resolve(value);
-    if (seenSkill.has(key)) continue;
-    seenSkill.add(key);
-    skills.push(key);
-  }
 
   const rawServers = raw.mcpServers === undefined ? {} : raw.mcpServers;
   if (!isPlainObject(rawServers)) throw new Error('mcpServers 必须是对象');
@@ -182,7 +161,7 @@ export function validateExtensions(input = {}) {
   }
   if (errors.length) throw new Error(errors.join('；'));
 
-  return { skills, mcpServers };
+  return { mcpServers };
 }
 
 /* ------------------------------------------------------------
@@ -220,29 +199,17 @@ function findSkill(skills, name) {
   return skills.find((skill) => skill.name === key);
 }
 
-function readSkillFile(skill) {
-  let text;
-  try {
-    text = fs.readFileSync(skill.filePath, 'utf8');
-  } catch (error) {
-    throw new Error(`读取技能「${skill.name}」失败：${errorMessage(error)}`);
-  }
-  if (Buffer.byteLength(text, 'utf8') <= SKILL_MAX_BYTES) return text;
-  return text.slice(0, SKILL_MAX_BYTES) + '\n\n[技能文件过长，已截断]';
-}
-
 /**
  * 选出「本书明确启用」的技能。
  * 没给 projectSkills / bookId（= 没打开作品）时就一个都没有：默认全禁用。
- * 全局 settings.skills 只作为额外发现目录传给技能库，不构成启用。
  *
- * @returns {{name:string, description:string, filePath:string}[]}
+ * @returns {{name:string, description:string}[]}
  */
-function enabledSkillList({ projectSkills, bookId, extraPaths, warnings }) {
-  if (!projectSkills || typeof projectSkills.inspect !== 'function') return [];
+function enabledSkillList({ projectSkills, bookId, warnings }) {
+  if (!bookId || !projectSkills) return [];
   let view;
   try {
-    view = projectSkills.inspect(bookId, extraPaths);
+    view = projectSkills.inspect(bookId);
   } catch {
     warnings.push({ kind: 'skill', name: 'skills', message: '技能库读取失败，本次未加载技能' });
     return [];
@@ -251,23 +218,10 @@ function enabledSkillList({ projectSkills, bookId, extraPaths, warnings }) {
   const skills = Array.isArray(view?.skills) ? view.skills : [];
   return skills
     .filter((skill) => skill?.enabled && !skill.disableModelInvocation)
-    .map((skill) => ({ name: String(skill.name), description: String(skill.description || ''), filePath: skill.filePath }));
+    .map(({ name, description }) => ({ name, description }));
 }
 
-/**
- * 运行时权限复查。作者在中途禁用某个技能后，旧会话里的工具也必须立刻失效：
- * 每次调用都重新读一遍「本书启用清单」，而不是信创建会话时的快照。
- */
-function skillRevoked({ projectSkills, bookId, extraPaths }, name) {
-  try {
-    const view = projectSkills.inspect(bookId, extraPaths);
-    return !(Array.isArray(view?.skills) ? view.skills : []).some((skill) => skill?.enabled && skill.name === name);
-  } catch {
-    return true;
-  }
-}
-
-function createSkillTools({ skills, projectSkills, bookId, extraPaths }) {
+function createSkillTools({ skills, projectSkills, bookId }) {
   const tools = [];
   if (skills.length) {
     tools.push(
@@ -288,16 +242,13 @@ function createSkillTools({ skills, projectSkills, bookId, extraPaths }) {
         execute: async (_toolCallId, params) => {
           const wanted = String(params?.name ?? '').trim();
           const skill = findSkill(skills, wanted);
-          if (skill && skillRevoked({ projectSkills, bookId, extraPaths }, skill.name)) {
-            throw new Error(`技能「${skill.name}」已在本作品的启用清单里关闭，不能再用。`);
-          }
           if (!skill) {
-            const names = skills.map((s) => s.name).join('、') || '（无）';
-            throw new Error(`没有名为「${params?.name ?? ''}」的技能。可用技能：${names}`);
+            throw new Error(`没有名为「${wanted}」的可用技能。`);
           }
+          const file = projectSkills.readEnabled(bookId, skill.name);
           return {
-            content: [{ type: 'text', text: readSkillFile(skill) }],
-            details: { name: skill.name, path: skill.filePath },
+            content: [{ type: 'text', text: file.text }],
+            details: { name: skill.name, path: file.path },
           };
         },
       })
@@ -334,7 +285,7 @@ function createSkillTools({ skills, projectSkills, bookId, extraPaths }) {
             content: [
               {
                 type: 'text',
-                text: `已保存技能「${created.name}」到 ${created.path}。\n新建技能默认为禁用：需要在「设置 → 技能」里为当前作品启用后，它才会出现在会话里。`,
+                text: `已保存技能「${created.name}」到 ${created.path}。\n新建技能默认为禁用：需要在「本书设置」里启用后，它才会出现在会话里。`,
               },
             ],
             details: { name: created.name, path: created.path, enabled: false },
@@ -449,12 +400,11 @@ async function connectServer(server, config, fetchImpl, isTaken) {
 /**
  * 打开扩展：只注册「本书明确启用」的本地技能 + 连接启用的 MCP 服务。
  *
- * 技能的门槛比 MCP 严：没给 projectSkills / bookId（没打开作品）时一个技能都不注册，
- * 全局 settings.skills 只作为额外发现目录，不构成启用。
+ * 没给 projectSkills / bookId（没打开作品）时一个技能都不注册。
  *
- * @param {object} settings          设置对象（只用 skills / mcpServers）
+ * @param {object} settings          设置对象（只用 mcpServers）
  * @param {typeof fetch} [fetchImpl] 代理或自定义 fetch（HTTP MCP 用）
- * @param {{projectSkills?: {inspect: Function, create?: Function}, bookId?: string|null}} [options]
+ * @param {{projectSkills?: {inspect: Function, readEnabled: Function, create?: Function}, bookId?: string|null}} [options]
  * @returns {Promise<{
  *   tools: unknown[],
  *   prompt: string,
@@ -464,15 +414,14 @@ async function connectServer(server, config, fetchImpl, isTaken) {
  * }>}
  */
 export async function openExtensions(settings = {}, fetchImpl, options = {}) {
-  const { skills: skillPaths, mcpServers } = validateExtensions(settings ?? {});
+  const { mcpServers } = validateExtensions(settings ?? {});
   const projectSkills = options?.projectSkills;
   const bookId = options?.bookId ?? null;
 
   const warnings = [];
-  // 全局 settings.skills 只是额外发现目录：技能是否启用由本书的清单决定
-  const skills = enabledSkillList({ projectSkills, bookId, extraPaths: skillPaths, warnings });
+  const skills = enabledSkillList({ projectSkills, bookId, warnings });
   const isTaken = new Set();
-  const tools = [...createSkillTools({ skills, projectSkills, bookId, extraPaths: skillPaths })];
+  const tools = createSkillTools({ skills, projectSkills, bookId });
   const clients = [];
   const serverLines = [];
 
@@ -496,9 +445,13 @@ export async function openExtensions(settings = {}, fetchImpl, options = {}) {
     serverLines.push(`- ${result.server}：${result.tools.length} 个工具`);
   }
 
-  let prompt = skillsPrompt(skills);
-  if (serverLines.length) {
-    prompt += ['', '', '[已连接的 MCP 服务]', '这些服务提供的工具已经可以直接调用：', ...serverLines].join('\n');
+  const mcpPrompt = serverLines.length
+    ? ['', '', '[已连接的 MCP 服务]', '这些服务提供的工具已经可以直接调用：', ...serverLines].join('\n') : '';
+  const enabledSkills = skills.map(s => s.name);
+  // 默认不扩大旧会话权限。每次向模型发请求前剔除已关闭或改为仅用户调用的技能。
+  function modelView() {
+    const current = skills.length ? enabledSkillList({ projectSkills, bookId, warnings: [] }).filter(s => enabledSkills.includes(s.name)) : [];
+    return { prompt: skillsPrompt(current) + mcpPrompt, read: current.length > 0, create: current.some(s => s.name === CREATE_SKILL_NAME) };
   }
 
   let closed = false;
@@ -508,6 +461,5 @@ export async function openExtensions(settings = {}, fetchImpl, options = {}) {
     await Promise.all(clients.map((client) => client.close().catch(() => {})));
   };
 
-  // enabledSkills：本次真正注册给模型的技能名，供上层校验「显式引用」是否成立
-  return { tools, prompt, warnings, enabledSkills: skills.map((skill) => skill.name), close };
+  return { tools, prompt: skillsPrompt(skills) + mcpPrompt, warnings, enabledSkills, modelView, close };
 }

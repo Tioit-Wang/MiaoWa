@@ -3,7 +3,7 @@
    - list/set 的形状与方法同步语义
    - 默认全禁用：没有打开作品 / 没写过清单 → 一个都不启用
    - 启用清单是独立本地文件，不碰 settings.json / 书稿
-   - 全局 settings.skills 只当额外发现目录
+   - 固定目录之外的技能不发现、不启用、不修改
    - 预装 create-skill（安全新建，不覆盖）
    - create()：未授权、路径越界、符号链接逃逸、重名覆盖、不自动启用
    ============================================================ */
@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import {
   CREATE_SKILL_NAME,
   ProjectSkills,
@@ -30,7 +31,7 @@ function tempDir(t, prefix = 'miaowa-ps-') {
   return dir;
 }
 
-/** 用给定名字写一个 test-dir 里的技能目录（模拟外部技能来源） */
+/** 在测试目录安装一个技能。 */
 function writeSkill(dir, name, { frontmatter = '', body = '# 正文\n' } = {}) {
   const skillDir = path.join(dir, name);
   fs.mkdirSync(skillDir, { recursive: true });
@@ -55,8 +56,8 @@ test('ProjectSkills：需要绝对 dataDir，list/set 同步返回', (t) => {
   assert.ok(Array.isArray(listed.skills));
   assert.equal(listed.directory, path.join(dir, 'skills'));
   for (const skill of listed.skills) {
-    assert.deepEqual(Object.keys(skill).sort(), ['description', 'enabled', 'name']);
-    assert.equal(typeof skill.enabled, 'boolean');
+    assert.deepEqual(Object.keys(skill).sort(), ['description', 'name']);
+    assert.equal(typeof skill.description, 'string');
   }
 
   const applied = store.set('book-one', []);
@@ -135,28 +136,29 @@ test('启用清单是独立本地文件，不碰 settings.json', (t) => {
   );
 });
 
-/* ---------------- 额外发现目录 ---------------- */
-test('额外发现目录只用于发现，启用与否仍由本书清单决定', (t) => {
-  const dir = tempDir(t);
-  const store = new ProjectSkills(dir);
-  store.set('book-one', ['writing-style'], [SKILLS_DIR]);
-  const view = store.list('book-one', [SKILLS_DIR]);
-  const found = Object.fromEntries(view.skills.map((s) => [s.name, s.enabled]));
-  assert.equal(found['writing-style'], true, '额外目录里的技能可以被显式启用');
-  assert.equal(found[CREATE_SKILL_NAME], false, '内置技能默认不启用');
+test('旧的额外目录参数不参与发现、启用或修改', (t) => {
+  const store = ProjectSkills(tempDir(t));
+  const outside = tempDir(t);
+  const externalFile = path.join(writeSkill(outside, 'external'), 'SKILL.md');
+  const before = fs.readFileSync(externalFile);
+  assert.deepEqual(store.list(null, [outside]).skills.map(s => s.name), [CREATE_SKILL_NAME]);
+  assert.throws(() => store.set('book-one', ['external'], [outside]), /没有名为/);
+  assert.deepEqual(fs.readFileSync(externalFile), before);
+  assert.equal(fs.existsSync(store.manifestFile), false);
+});
 
-  // 只给额外目录、不给清单 → 依然全禁用
-  const other = new ProjectSkills(tempDir(t));
-  const otherSkills = other.list('book-x', [SKILLS_DIR]).skills;
-  assert.ok(otherSkills.some((s) => s.name === 'writing-style'), '额外目录的技能应被发现');
-  assert.deepEqual(otherSkills.filter((s) => s.enabled), [], '没有清单就一个都不启用');
-
-  // 不存在的额外目录只留 warning，不影响 list 形状
-  const missing = path.join(dir, 'nope');
-  const inspected = store.inspect('book-one', [missing]);
-  assert.deepEqual(inspected.warnings, [
-    { kind: 'skill', name: path.resolve(missing), message: '技能路径不存在，已跳过' },
-  ]);
+test('preload：读取全局目录不需书，打开目录的 IPC 不转发任何参数', async () => {
+  const calls = []; let api;
+  const mockElectron = {
+    contextBridge: { exposeInMainWorld: (_key, value) => { api = value; } },
+    ipcRenderer: { invoke: (...args) => { calls.push(args); } },
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(here, '../src/preload/index.cjs'), 'utf8'), { require: () => mockElectron });
+  await api.projectSkills.list(null);
+  assert.equal(calls[0][0], 'project-skills:list');
+  assert.equal(calls[0][1].bookId, null);
+  await api.projectSkills.openDirectory(SKILLS_DIR);
+  assert.deepEqual(calls[1], ['project-skills:openDirectory']);
 });
 
 /* ---------------- 预装 create-skill ---------------- */
@@ -274,20 +276,64 @@ test('create：符号链接指向库外时拒绝，不写穿过去', (t) => {
   assert.deepEqual(fs.readdirSync(outside), [], '库外目录不得被写入');
 });
 
-test('create：额外发现目录不参与写入', (t) => {
-  const dir = tempDir(t);
-  const extra = tempDir(t, 'miaowa-extra-');
-  const store = new ProjectSkills(dir);
-  store.set('book-one', [CREATE_SKILL_NAME], [extra]);
+test('skills 根目录若是外部链接，不可浏览、启用、新建或打开，也不预装模板', (t) => {
+  const store = ProjectSkills(tempDir(t));
+  const outside = tempDir(t);
+  writeSkill(outside, 'external');
+  fs.writeFileSync(path.join(outside, '.enabled.json'), JSON.stringify({ book: [CREATE_SKILL_NAME] }));
+  fs.symlinkSync(outside, store.dir, 'junction');
+  const before = fs.readdirSync(outside);
+  const view = store.list(null);
+  assert.deepEqual(view.skills, []);
+  assert.ok(view.warnings.length);
+  assert.deepEqual(store.enabledNames('book'), []);
+  assert.throws(() => store.ensureLocal(), /技能目录/);
+  assert.throws(() => store.set('book', []), /技能目录/);
+  assert.throws(() => store.create('book', { name: 'new', description: 'd', body: 'b' }));
+  assert.deepEqual(fs.readdirSync(outside), before);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(outside, '.enabled.json'))), { book: [CREATE_SKILL_NAME] });
+});
 
-  const created = store.create('book-one', { name: 'extra-skill', description: 'd', body: 'b' }, [extra]);
-  assert.equal(created.directory, path.join(dir, 'skills'));
-  assert.ok(created.path.startsWith(path.join(dir, 'skills')));
-  assert.deepEqual(fs.readdirSync(extra), [], '不得写进额外发现目录');
+test('文件链接不能注册技能或让外部清单授权，也不替换用户链接', (t) => {
+  const store = ProjectSkills(tempDir(t));
+  const outside = tempDir(t);
+  const skill = path.join(writeSkill(outside, 'external'), 'SKILL.md');
+  const manifest = path.join(outside, 'manifest.json');
+  fs.writeFileSync(manifest, JSON.stringify({ book: [CREATE_SKILL_NAME] }));
+  store.ensureLocal();
+  try { fs.symlinkSync(manifest, store.manifestFile, 'file'); } catch (e) {
+    if (e.code === 'EPERM') return t.skip('当前用户不能创建文件符号链接');
+    throw e;
+  }
+  fs.symlinkSync(skill, path.join(store.dir, 'external.md'), 'file');
+  assert.deepEqual(store.inspect('book').enabledSkills, []);
+  assert.deepEqual(store.list(null).skills.map(s => s.name), [CREATE_SKILL_NAME]);
+  assert.throws(() => store.set('book', []), /普通文件/);
+  assert.ok(fs.lstatSync(store.manifestFile).isSymbolicLink());
 });
 
 test('create：未打开作品时拒绝', (t) => {
   const dir = tempDir(t);
   const store = new ProjectSkills(dir);
   assert.throws(() => store.create(null, { name: 'x', description: 'd', body: 'b' }), /还没有打开作品/);
+});
+
+test('数据目录链接不能导致在目标下创建 skills 目录', (t) => {
+  const outside = tempDir(t);
+  const linked = path.join(tempDir(t), 'workspace');
+  fs.symlinkSync(outside, linked, 'junction');
+  const store = ProjectSkills(linked);
+  assert.deepEqual(store.list(null).skills, []);
+  assert.throws(() => store.ensureLocal(), /链接/);
+  assert.deepEqual(fs.readdirSync(outside), []);
+});
+
+test('新建技能不得继承其他作品对已移除的同名技能的旧授权', (t) => {
+  const store = ProjectSkills(tempDir(t));
+  store.ensureLocal();
+  const manifest = JSON.stringify({ current: [CREATE_SKILL_NAME], other: ['retired'] });
+  fs.writeFileSync(store.manifestFile, manifest);
+  assert.throws(() => store.create('current', { name: 'retired', description: 'd', body: 'b' }), /启用清单/);
+  assert.equal(fs.existsSync(path.join(store.dir, 'retired')), false);
+  assert.equal(fs.readFileSync(store.manifestFile, 'utf8'), manifest);
 });

@@ -7,3 +7,4 @@ release/
 .DS_Store
 Thumbs.db
 src/renderer/__probe.html
+/ai-sessions/

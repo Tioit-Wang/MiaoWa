@@ -1,0 +1,34 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="../../src/renderer/styles.css"><link rel="stylesheet" href="../../src/renderer/settings.css">
+<div class="titlebar"><div class="tb-group"></div></div><output id="result">PENDING</output>
+<script>
+const rows=Array.from({length:60},(_,i)=>({modelId:'long/model-'+String(i).padStart(2,'0'),displayName:'Candidate '+i,contextWindow:65536}));
+const provider={id:'local',providerId:'custom',name:'Local',enabled:true,baseUrl:'https://fixture.invalid/v1',apiStyle:'openai-completions',apiKeySet:true,models:rows.slice(0,58).map(x=>({id:x.modelId}))};
+let stored={locale:'zh-CN',providers:[provider,{...provider,id:'second',name:'Second',models:[],enabled:false}],activeModel:{providerId:'local',modelId:rows[0].modelId}},saved=0,discovered=0,fail=false;
+window.miaowa={settings:{get:async()=>structuredClone(stored),set:async p=>{saved++;Object.assign(stored,p);return structuredClone(stored);}},ai:{listModels:async()=>{discovered++;return fail?{ok:false,error:'offline'}:{ok:true,models:rows}},test:async()=>({ok:true,model:'demo'})}};
+</script>
+<script src="../../src/renderer/i18n.js"></script><script src="../../src/renderer/model-profiles-ui.js"></script><script src="../../src/renderer/library-settings.js"></script><script src="../../src/renderer/settings.js"></script>
+<script>
+(async()=>{
+ const q=s=>document.querySelector(s), all=s=>Array.from(document.querySelectorAll(s));
+ const check=(v,msg)=>{if(!v)throw Error(msg);}; const act=a=>q('[data-act="'+a+'"]').click();
+ const input=(s,v)=>{const el=q(s);el.value=v;el.dispatchEvent(new Event(el.tagName==='SELECT'?'change':'input',{bubbles:true}));};
+ const settled=async fn=>{for(let i=0;i<80;i++){if(fn())return;await Promise.resolve();}throw Error('not ready: '+fn);};
+ MW_SETTINGS.mount();q('.titlebar #btn-settings').click();await settled(()=>q('.st-dialog'));q('[data-sec=model]').click();
+ check(all('.st-service-row').length===2 && !q('.st-provider-editor') && !discovered,'overview should be compact and offline');
+ act('edit-profile');check(q('#st-edit-key').type==='password' && !q('#st-edit-key').value,'key visibility');act('refresh-models');await settled(()=>all('[data-disc-toggle]').length===60);
+ const view=q('.st-provider-editor'); const trays=()=>all('.st-model-tray').map(el=>el.getBoundingClientRect());
+ for(const width of [760,440]){view.style.width=width+'px';const [a,b]=trays();check(width===760?b.left>=a.right:b.top>=a.bottom,'responsive model panes');for(const el of all('.st-model-list,.st-picked'))check(el.clientHeight>=64 && el.scrollHeight>el.clientHeight && el.scrollWidth<=el.clientWidth+1,'list geometry');}
+ view.style.width='';const available=q('.st-model-list');available.scrollTop=available.scrollHeight;const top=available.scrollTop;
+ q('[data-disc-toggle][data-model-id="long/model-59"]').click();check(Math.abs(q('.st-model-list').scrollTop-top)<=1,'scroll reset on selection');
+ input('[data-model-search=available]','Candidate 59');check(all('[data-disc-toggle]').length===1 && q('[data-disc-toggle]').getAttribute('aria-checked')==='true','available search');
+ input('[data-model-search=chosen]','does not exist');check(q('[data-no-matches]'),'chosen no matches');input('[data-model-search=chosen]','model-59');check(all('[data-picked-model]:not([hidden])').length===1,'chosen search');
+ input('[data-alias][data-model-id="long/model-59"]','Book writer');q('[data-act=activate-model][data-model-id="long/model-59"]').click();
+ input('[data-field="provider.apiStyle"]','openai-responses');act('test-model');await settled(()=>q('#st-test-model-local').textContent.includes('demo'));
+ fail=true;act('refresh-models');await settled(()=>q('#st-disc-status-local').textContent.includes('offline'));input('[data-manual-for]','offline/manual');act('add-manual');check(q('[data-picked-model][data-model-id="offline/manual"]'),'manual fallback');
+ act('back-profiles');check(q('#st-active-model').value==='local::long/model-59' && !saved,'draft navigation');act('save');await settled(()=>!q('.st-dialog'));
+ check(saved===1 && stored.providers[0].apiStyle==='openai-responses' && stored.providers[0].models.find(m=>m.id==='long/model-59').name==='Book writer','changes not persisted');
+ await MW_SETTINGS.open('model');act('toggle-profile');check(q('.st-service-row').dataset.enabled==='false','toggle switch');act('add-profile');check(q('[data-field="provider.name"]') && !q('#st-edit-key').value,'add opens new service');act('remove-profile');check(all('.st-service-row').length===2,'remove returns to overview');await MW_SETTINGS.close();check(saved===1 && stored.providers[0].enabled,'cancel changed settings');
+ const root=document.createElement('div');document.body.append(root);MW_SETTINGS.renderSection('model',root,{...stored,providers:[stored.providers[0]]},()=>{});check(root.querySelector('.st-provider-editor'),'single-provider onboarding');
+ q('#result').textContent='PASS';
+})().catch(err=>{document.querySelector('#result').textContent=err.message;});
+</script>

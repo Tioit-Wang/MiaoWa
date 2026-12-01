@@ -1,0 +1,77 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>妙蛙 · 导航菜单测试数据</title>
+<link rel="stylesheet" href="../../src/renderer/styles.css"><link rel="stylesheet" href="../../src/renderer/settings.css"></head><body>
+<!-- Independent renderer fixture; only the desktop bridge is replaced by in-memory demo data. -->
+<div class="app"><header class="titlebar"><span class="tb-brand">妙蛙 · 测试数据</span><span class="tb-file" id="tb-file"></span><output id="result">DEMO</output></header>
+<div class="workspace"><div id="shelf" class="view"><div id="grid"></div><button id="btn-import">导入</button></div>
+<div id="studio" class="view"><div class="studio-grid"><aside class="col col-nav">
+<div class="nav-head"><span class="nav-title"></span><div class="nav-tools"><button data-mode="tree">结构</button><button data-mode="outline">大纲</button></div></div>
+<div class="nav-sub"><b id="nav-chaps"></b>章 · <b id="nav-words"></b>字</div><div class="nav-scroll" id="nav"></div>
+<div class="nav-foot"><div class="nav-tabs" id="nav-tabs"><button class="nav-tab" data-tab="chapters"></button><button class="nav-tab" data-tab="roles"></button><button class="nav-tab" data-tab="lore"></button></div></div></aside>
+<section class="col col-main"><div class="ed-head"><div class="pill"><span id="crumb-vol"></span> › <span id="crumb-chapter"></span></div><button id="btn-chapter-history">历史</button></div>
+<div class="ed-scroll" id="ed-scroll"><article class="doc" id="doc" contenteditable="true"></article></div><div class="entity-view" id="entity-view" hidden><div class="entity-scroll"><div class="entity-body" id="entity-body"></div></div></div>
+<div class="ed-foot"><b id="foot-state"></b><b id="foot-chars"></b>字 <span id="save-text"></span></div></section>
+<aside class="col col-ai"><div class="ai-head">AI 编辑器</div><div id="composer-shell" class="composer-shell"><div id="ask" contenteditable="true"></div><div id="ac-panel"></div><button id="btn-send">发送</button></div></aside></div></div></div></div><div id="toast" role="status"></div>
+<script>
+const q = s => document.querySelector(s), qa = s => [...document.querySelectorAll(s)];
+const ch = (id, vol, title) => ({id,vol,title,state:'draft',words:2,content:'<p>正文</p>'});
+let stored = {id:'book-a',title:'河灯记（测试数据）',rev:0,chapters:[ch('c1','上卷','渡口'),ch('c2','上卷','雾中来信'),ch('c3','下卷','归途')],
+  roles:[{id:'r1',name:'沈舟',sub:'渡客',states:[]},{id:'r2',name:'阿灯',sub:'守灯人',states:[{cat:'位置',ch:'雾中来信',text:'河埠'}]}],
+  lore:[{id:'l1',name:'江图',cat:'物品',desc:'地图'},{id:'l2',name:'回风渡',cat:'地址',desc:'渡口'}]};
+const historyCalls = [], writes = [], questions = [];
+let confirmAnswer = false, saveFailure = false;
+window.miaowa = {win:{},ai:{setBook:async()=>{}},info:async()=>({version:'demo',dataDir:'demo'}),settings:{get:async()=>({onboardingDone:true})},
+  confirm:async opts=>{questions.push(opts);return confirmAnswer;}, invoke:async(cmd,args)=>{
+    if (cmd==='list_books') return [{id:stored.id,title:stored.title}];
+    if (cmd==='read_book') return structuredClone(stored);
+    if (cmd==='write_book') { if(saveFailure) throw Error('测试保存失败'); if(args.expectedRev!==stored.rev) throw Error('版本不符'); stored=structuredClone(args.book); stored.rev++; writes.push(stored.rev);return {rev:stored.rev}; }
+    if (cmd==='list_chapter_versions') {historyCalls.push(args);return {items:[],total:0};}
+    throw Error('unexpected: '+cmd);
+  }};
+</script>
+<script src="../../src/renderer/chapter-diff.js"></script><script src="../../src/renderer/editor-tools.js"></script><script src="../../src/renderer/inline-composer.js"></script><script src="../../src/renderer/nav-context.js"></script><script src="../../src/renderer/app.js"></script>
+<script>
+(async () => {
+  const check = (ok,msg) => {if(!ok) throw Error(msg);};
+  const until = async fn => {for(let i=0;i<100;i++) {if(fn())return;await new Promise(r=>setTimeout(r,10));}throw Error('未就绪：'+fn);};
+  const key = (el,key,opts={}) => el.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true,...opts}));
+  const menu = () => q('#nav-context-menu');
+  const right = (el,x,y) => {const r=el.getBoundingClientRect();el.dispatchEvent(new MouseEvent('contextmenu',{button:2,clientX:x??r.right-32,clientY:y??r.bottom,bubbles:true,cancelable:true}));check(menu(),'no menu: '+el.outerHTML);};
+  const cmd = name => {const btn=q('[data-command="'+name+'"]');check(btn && !btn.disabled,'missing command: '+name);btn.click();};
+  const chapter = i => q('#nav [data-i="'+i+'"]'), row = i => q('#nav [data-idx="'+i+'"]'), tab = type => q('.nav-tab[data-tab="'+type+'"]');
+  const name = text => {q('#nav-name-value').value=text;q('.nav-name-dialog form').requestSubmit();};
+  await until(()=>window.MW_PREPARE_WRITE); await openBook(stored.id);
+  if (!location.hash.includes('test')) {right(chapter(1));return;}
+  const initial = chapter(1);
+  right(initial.querySelector('.nm'),innerWidth-1,innerHeight-1);
+  check(menu().getAttribute('aria-label')==='章节：雾中来信' && currentChapter().id==='c1','context switched chapter');
+  const rect=menu().getBoundingClientRect();check(rect.top>=7&&rect.left>=7&&rect.bottom<=innerHeight-7&&rect.right<=innerWidth-7,'edge placement');
+  check(qa('[role=menuitem]').every(b=>b.querySelector('svg[aria-hidden=true]')),'menu icons');
+  if(location.hash.includes('reduce'))check(getComputedStyle(menu()).animationName==='none','reduced motion');
+  key(document.activeElement,'End');check(document.activeElement.dataset.command==='remove','End');key(document.activeElement,'ArrowDown');check(document.activeElement.dataset.command==='chapter','wrap');
+  key(document.activeElement,'Escape');check(!menu()&&document.activeElement===initial&&BOOK,'Escape focus');
+  key(initial,'F10',{shiftKey:true});key(document.activeElement,'ArrowDown');check(document.activeElement.dataset.command==='edit','Shift+F10');key(document.activeElement,'Escape');
+  key(initial,'ContextMenu');key(document.activeElement,'ArrowDown');key(document.activeElement,'Enter');check(q('#nav-name-value')===document.activeElement,'keyboard activation');q('.nav-name-dialog button[type=button]').click();
+  key(initial,'ContextMenu');check(!!menu(),'menu key');q('#doc').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));check(!menu(),'outside dismissal');
+  for (const theme of ['dark','sepia','light']) {document.documentElement.dataset.theme=theme;right(initial);check(getComputedStyle(menu()).backgroundColor===getComputedStyle(document.body).backgroundColor,'menu theme: '+theme);key(document.activeElement,'Escape');}
+  q('#doc p').textContent='尚未落盘的正文';q('#doc').dispatchEvent(new Event('input',{bubbles:true}));
+  q('[data-mode=outline]').click();right(chapter(1));cmd('history');await until(()=>historyCalls.length);check(historyCalls[0].chapterId==='c2'&&historyCalls[0].id==='book-a'&&stored.chapters[0].content.includes('尚未落盘'),'wrong history or lost edits');q('dialog.book-dialog').close();
+  q('[data-mode=tree]').click();right(chapter(1));cmd('edit');name('<过桥>');await until(()=>chapter(1).textContent.includes('<过桥>'));check(currentChapter().id==='c1'&&BOOK.roles[1].states[0].ch==='<过桥>','rename relation');
+  right(q('[data-volume=上卷]'));cmd('edit');name('下卷');check(q('#nav-name-error').textContent.includes('同名'),'collision');name('启程');await until(()=>q('[data-volume=启程]'));check(BOOK.chapters.map(c=>c.vol).join()==='启程,启程,下卷','rename volume scope');
+  right(q('[data-volume=启程]'));cmd('addChapter');check(S.chapter===2&&currentChapter().vol==='启程'&&BOOK.chapters[3].id==='c3','volume insert');
+  const activeId=currentChapter().id;right(chapter(0));cmd('remove');await Promise.resolve();check(questions.at(-1).message.includes('渡口')&&BOOK.chapters.length===4,'cancel delete');
+  confirmAnswer=true;right(chapter(0));cmd('remove');await until(()=>BOOK.chapters.length===3);check(S.chapter===1&&currentChapter().id===activeId,'delete before active chapter');
+  right(q('#nav'));check(!q('[data-command=remove]')&&q('[data-command=addVolume]'),'blank menu');cmd('addVolume');name('番外');await until(()=>currentChapter().vol==='番外');check(S.chapter===3,'new volume');
+  tab('roles').click();right(row(1));cmd('state');check(q('#state-timeline').textContent.includes('河埠')&&q('#ent-name').value==='阿灯','role state target');
+  q('#state-open').click();q('#state-input').value='未提交的近况';q('#state-cats [data-cat=秘密]').click();
+  right(row(0));cmd('reference');check(MW_COMPOSER.read().refs[0].id==='r1'&&q('#ent-name').value==='阿灯','reference target');
+  right(row(0));cmd('remove');await until(()=>BOOK.roles.length===1);check(S.entity.idx===0&&q('#ent-name').value==='阿灯','delete before active role');
+  check(q('#state-input').value==='未提交的近况'&&q('#state-cats .is-active').textContent==='秘密','lost state draft');
+  right(tab('lore'));check(menu().textContent.includes('新建设定')&&!q('[data-command=remove]'),'inactive footer target');cmd('add');check(S.entity.kind==='lore'&&S.navTab==='lore'&&BOOK.lore.length===3,'create lore from inactive footer');
+  right(row(1));cmd('edit');check(q('#ent-desc').value==='渡口','lore edit target');right(row(1));cmd('remove');await until(()=>!S.entity);check(q('#crumb-chapter').textContent===currentChapter().title&&q('#entity-view').hidden,'delete active lore');
+  tab('chapters').click();while(BOOK.chapters.length>1){const n=BOOK.chapters.length;right(chapter(0));cmd('remove');await until(()=>BOOK.chapters.length<n);}right(chapter(0));check(q('[data-command=remove]').disabled,'last chapter');key(document.activeElement,'Escape');
+  await flushSave();check(stored.chapters.length===1&&stored.roles.length===1&&stored.lore.length===2&&writes.length,'save to bridge');
+  saveFailure=true;right(q('#nav'));cmd('addChapter');await until(()=>q('#save-text').textContent==='未保存');check(BOOK.chapters.length===2&&stored.chapters.length===1,'preserve unsaved action');saveFailure=false;await flushSave();
+  let release;confirmAnswer=new Promise(r=>{release=r;});right(chapter(0));cmd('remove');await openBook(stored.id);release(true);await new Promise(r=>setTimeout(r,10));check(BOOK.chapters.length===2,'stale confirmation mutated replacement book');
+  q('#result').textContent='PASS';
+})().catch(e=>{q('#result').textContent='FAIL: '+e.message;});
+</script></body></html>

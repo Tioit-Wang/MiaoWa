@@ -44,7 +44,7 @@
   async function suggest() {
     hide();const r=currentRange(); if(!r?.collapsed||r.startContainer.nodeType!==Node.TEXT_NODE)return;
     const prefix=r.startContainer.data.slice(0,r.startOffset),m=/([@/])([^\s@/]*)$/.exec(prefix);if(!m)return;
-    const run=generation,kind=m[1],q=m[2].toLocaleLowerCase();
+    const run=generation,kind=m[1],q=m[2].toLocaleLowerCase().replace(kind==='/' ? /^skill:/ : /$^/,'');
     let items;try{items=kind==='@'?options.refs():await options.skills();}catch{if(run===generation)draw('无法读取技能，请检查本书设置');return;}
     if(run!==generation)return;matches=items.filter(v=>v.label.toLocaleLowerCase().includes(q)||String(v.hint||'').toLocaleLowerCase().includes(q)).slice(0,50);
     triggerRange=r.cloneRange();triggerRange.setStart(r.startContainer,r.startOffset-m[0].length);active=0;

@@ -1,7 +1,6 @@
 /* ============================================================
    妙蛙写作 · 设置面板
-   模态窗 + 五个分区。所有改动先落在 draft 上，点保存才落盘。
-   主题与语言即时预览，取消则回滚。
+   外观即时应用并单独落盘；其余偏好与当前书的技能在点保存时提交。
    ============================================================ */
 (function () {
   'use strict';
@@ -18,7 +17,8 @@
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
 
-  const SECTIONS = ['appearance', 'language', 'model', 'network', 'extensions', 'about'];
+  const SECTIONS = ['appearance', 'language', 'model', 'network', 'skills', 'mcp', 'book', 'data', 'about'];
+  const APPEARANCE = ['theme', 'accent', 'fontSize', 'lineHeight'];
 
   const THEMES = [
     { id: 'light', labelKey: 'settings.appearance.themeLight', paper: '#ffffff', ink: '#1d1d1f' },
@@ -68,7 +68,6 @@
     fontSize: 17,
     lineHeight: 1.9,
     locale: 'zh-CN',
-    skills: [],
     mcpServers: {},
     providers: DEFAULT_PROVIDERS,
     activeModel: { providerId: DEFAULT_PROFILE_ID, modelId: 'deepseek-chat' },
@@ -87,8 +86,8 @@
   };
 
   const clone = (v) => JSON.parse(JSON.stringify(v));
-  /** 顶层字段浅合并；对象字段默认再深一层。skills / mcpServers 整体替换（删条目要生效）。 */
-  const REPLACE_KEYS = new Set(['skills', 'mcpServers']);
+  /** Server collections replace the old map so deleted entries stay deleted. */
+  const REPLACE_KEYS = new Set(['mcpServers']);
   const merge = (base, patch) => {
     const out = clone(base);
     for (const k of Object.keys(patch || {})) {
@@ -112,14 +111,41 @@
   let opener = null;
   let keyVisible = false;
   const changeListeners = [];
+  let bookPrefs, busy = false, queued = {}, appearanceWrite = null;
+  function lock(value) {
+    busy = value;
+    if (dialogEl) { dialogEl.inert = value; dialogEl.setAttribute('aria-busy', String(value)); }
+  }
+  function globalDraftChanged() {
+    return Object.keys(draft).some(k => !APPEARANCE.includes(k) && JSON.stringify(draft[k]) !== JSON.stringify(SAVED[k]));
+  }
+  // Keep at most one write in flight. A later slider event supersedes queued values.
+  function persistAppearance(patch) {
+    Object.assign(queued, patch);
+    if (!appearanceWrite) appearanceWrite = (async () => {
+      while (Object.keys(queued).length) {
+        const batch = queued; queued = {};
+        try {
+          const saved = await api.settings.set(batch);
+          for (const k of Object.keys(batch)) SAVED[k] = saved[k];
+        } catch (err) {
+          for (const k of Object.keys(batch)) if (!(k in queued)) draft[k] = SAVED[k];
+          applySettings(draft);
+          const message = '外观保存失败：' + err.message;
+          if (dialogEl && active === 'appearance') rerenderPane();
+          setSaveError(message); window.MW_TOAST?.(message);
+        }
+      }
+    })().finally(() => { appearanceWrite = null; });
+    return appearanceWrite;
+  }
 
   /** 每个分区记住自己的滚动位置，切页回来不跳顶 */
   const paneScroll = Object.create(null);
   /** 当前挂着的草稿宿主（设置面板 / 引导弹窗都用同一个发现逻辑） */
   let host = null;
-  /** 扩展分区的原始文本：解析失败时不能丢用户输入，也不能拿脏值覆盖 draft */
-  let extText = { skills: '', mcp: '' };
-  let extError = { skills: '', mcp: '' };
+  let mcpPage = null;
+  const mcp = () => mcpPage ||= window.MW_EXTENSIONS_UI.createMcpPage();
 
   /* ---------------- 主题 / 语言应用 ---------------- */
 
@@ -284,8 +310,20 @@
   }
 
   function rerenderCurrent() {
+    const before = HQ('.st-provider-editor');
+    const scroll = before && ['.st-model-list', '.st-picked'].map(s => before.querySelector(s).scrollTop);
+    const focus = before?.contains(document.activeElement) ? document.activeElement : null;
     if (host && typeof host.rerender === 'function') host.rerender();
     else rerenderPane();
+    const after = HQ('.st-provider-editor');
+    if (before && after?.dataset.profile === before.dataset.profile) {
+      ['.st-model-list', '.st-picked'].forEach((s, i) => { after.querySelector(s).scrollTop = scroll[i]; });
+      if (focus) {
+        const same = [...after.querySelectorAll('button,input,select')].find(el => el.tagName === focus.tagName &&
+          ['act','field','modelId','discToggle','alias','modelSearch','manualFor'].every(k => el.dataset[k] === focus.dataset[k]));
+        (same || after.querySelector('[data-model-search="chosen"]')).focus({preventScroll:true});
+      }
+    }
   }
 
   /** 所有服务 / 模型改动都走这里：克隆 → 改 → 重算 activeModel 与派生 model */
@@ -304,6 +342,19 @@
 
   /* ---------------- 每服务一份发现状态 ---------------- */
   const discoverAll = Object.create(null);
+  // Ephemeral navigation and list filters never enter the persisted settings.
+  let modelView = modelEditor('');
+  function modelEditor(id) { return { id, available: '', chosen: '', manual: '' }; }
+  function showModelEditor(id) {
+    const returnId = modelView.id;
+    modelView = modelEditor(id); keyVisible = false;
+    rerenderCurrent();
+    const pane = HQ('.st-provider-editor') || HQ('#st-svc-list');
+    pane?.closest('.st-pane,.ob-body')?.scrollTo(0, 0);
+    const target = id ? pane?.querySelector('[data-act="back-profiles"]') :
+      Array.from(pane?.querySelectorAll('[data-act="edit-profile"]') || []).find(el => el.dataset.profileId === returnId);
+    (target || HQ('[data-act="add-profile"]'))?.focus({preventScroll:true});
+  }
   const DISCOVER_DEBOUNCE_MS = 600;
 
   function discoverState(profileId) {
@@ -369,6 +420,7 @@
     const profile = profileById(cur, profileId);
     if (!profile) return;
     const st = discoverState(profileId);
+    clearTimeout(st.timer); st.timer = null;
     const gen = ++st.gen;
     st.sig = discoverSignature(profile);
     st.error = '';
@@ -437,8 +489,9 @@
     const p = profileById(currentDraft(), profileId);
     if (!p) return;
     const st = discoverState(profileId);
+    const sig = discoverSignature(p);
     // 同一份配置已经拉过（成功或失败）就不再自动重试，避免每次重画都打服务商
-    if (sig === st.sig && st.source !== 'idle' && !st.timer) return;
+    if (sig === st.sig && st.source !== 'idle') return;
     clearTimeout(st.timer);
     st.gen += 1;
     st.sig = sig;
@@ -472,8 +525,8 @@
         apiKey: '',
       });
     });
-    rerenderCurrent();
-    setTimeout(() => HQ('[data-field="provider.name"][data-profile-id="' + id + '"]')?.focus(), 20);
+    showModelEditor(id);
+    HQ('[data-field="provider.name"]')?.focus();
   }
 
   function removeProfile(profileId) {
@@ -483,7 +536,7 @@
       const at = list.findIndex((p) => p.id === profileId);
       if (at >= 0) list.splice(at, 1);
     });
-    rerenderCurrent();
+    showModelEditor('');
   }
 
   function toggleProfile(profileId, enabled) {
@@ -541,6 +594,7 @@
     const input = HQ('[data-manual-for="' + profileId + '"]');
     const id = String((input && input.value) || '').trim();
     if (!id) return;
+    modelView.manual = ''; modelView.chosen = '';
     commitProviders((list) => {
       const p = list.find((x) => x.id === profileId);
       if (!p) return;
@@ -575,7 +629,9 @@
   function onProfileField(el, field) {
     const profileId = el.getAttribute('data-profile-id');
     const value = el.value;
+    if (field === 'apiStyle') { setApiStyle(profileId, value); return; }
     if (field === 'providerId') {
+      // Keep a user-entered gateway when switching presets.
       const preset = MP.presetOf(value);
       commitProviders((list) => {
         const p = list.find((x) => x.id === profileId);
@@ -597,10 +653,8 @@
       else if (field === 'apiKey') p.apiKey = String(value || '');
     });
     if (field === 'name') {
-      // 名字进下拉与输入框标签，其它地方重画一次就够
-      const select = HQ('#st-active-model');
-      const cur = currentDraft();
-      if (select) select.innerHTML = activeOptionsHtml(cur, resolveActive(cur));
+      const title = HQ('[data-edit-title]');
+      if (title) title.textContent = MP.profileLabel(profileById(currentDraft(), profileId));
     }
     if (field === 'baseUrl' || field === 'apiKey') scheduleDiscover(profileId);
   }
@@ -616,8 +670,10 @@
   function sectionModel(s) {
     const state = { providers: s.providers || [], activeModel: s.activeModel || {} };
     const active = resolveActive(state);
+    const editing = profileById(state, modelView.id);
+    if (editing) return profileCardHtml(editing, active);
     const cards = state.providers.length
-      ? state.providers.map((p) => profileCardHtml(p, active)).join('')
+      ? state.providers.map(p => serviceRowHtml(p, active)).join('')
       : '<div class="st-svc-empty">' + esc(T('settings.model.noServices')) + '</div>';
     const scalars = s.model || {};
     const temperature = Number(scalars.temperature ?? 0.7);
@@ -627,11 +683,10 @@
     return (
       '<h3 class="st-section-title">' + esc(T('settings.model.title')) + '</h3>' +
       '<p class="st-section-desc">' + esc(T('settings.model.desc')) + '</p>' +
-      '<div class="st-svc-head">' +
-        '<span class="st-help">' + esc(T('settings.model.servicesHint')) + '</span>' +
-        '<button type="button" class="st-btn sm" data-act="add-profile">+ ' + esc(T('settings.model.addService')) + '</button>' +
-      '</div>' +
+      '<div class="st-svc-head"><h4>' + esc(T('settings.model.services')) + ' <small class="st-count">' + state.providers.length + '</small></h4>' +
+        '<button type="button" class="st-btn sm" data-act="add-profile">＋ ' + esc(T('settings.model.addService')) + '</button></div>' +
       '<div class="st-svc-list" id="st-svc-list">' + cards + '</div>' +
+      '<h4 class="st-defaults-title">' + esc(T('settings.model.defaults')) + '</h4><div class="st-defaults">' +
       row(
         T('settings.model.activeModel'),
         '<select class="st-select" id="st-active-model">' + activeOptionsHtml(state, active) + '</select>',
@@ -672,7 +727,7 @@
             esc(activeProfile ? '' : T('settings.model.noActive')) + '</span>' +
         '</div>',
         ''
-      )
+      ) + '</div>'
     );
   }
 
@@ -701,71 +756,49 @@
     return groups || '<option value="">' + esc(T('settings.model.noModels')) + '</option>';
   }
 
-  function profileCardHtml(p, active) {
-    const presetOpts = PROVIDERS.map(
-      (x) =>
-        '<option value="' + esc(x.id) + '"' + (p.providerId === x.id ? ' selected' : '') + '>' + esc(x.label) + '</option>'
-    ).join('');
-    const styleBtns = API_STYLES.map(
-      (v) =>
-        '<button type="button" class="st-api' + (p.apiStyle === v ? ' is-on' : '') + '" data-act="set-api-style" data-profile-id="' +
-        esc(p.id) + '" data-value="' + esc(v) + '" aria-pressed="' + (p.apiStyle === v ? 'true' : 'false') + '">' +
-        esc(apiStyleLabel(v)) + '</button>'
-    ).join('');
-    const hasKey = p.apiKeySet || p.apiKey;
-    const disc = discoverState(p.id);
+  function serviceRowHtml(p, active) {
+    const name = MP.profileLabel(p), id = esc(p.id), enabled = p.enabled !== false;
+    const isDefault = active.providerId === p.id && enabled;
+    let hostName = ''; try { hostName = new URL(p.baseUrl).host; } catch { /* incomplete draft */ }
+    return `<div class="st-service-row" data-enabled="${enabled}">
+      <button type="button" class="st-service-open" data-act="edit-profile" data-profile-id="${id}">
+        <span aria-hidden="true" class="st-monogram">${esc(Array.from(name)[0] || '·')}</span>
+        <span class="st-service-copy"><strong>${esc(name)}</strong><small>${esc([hostName, apiStyleLabel(p.apiStyle), T('settings.model.modelCount',{count:p.models.length})].filter(Boolean).join(' · '))}</small></span>
+        ${isDefault ? `<span class="st-default-tag">${esc(T('settings.model.isActive'))}</span>` : ''}
+        <span class="st-chevron" aria-hidden="true">›</span>
+      </button>
+      <label class="st-switch" title="${esc(T('settings.model.enabled'))}"><input type="checkbox" role="switch" aria-label="${esc(T('settings.model.enabled')+' · '+name)}" data-act="toggle-profile" data-profile-id="${id}" ${enabled?'checked':''}><span aria-hidden="true"></span></label>
+    </div>`;
+  }
 
-    return (
-      '<section class="st-svc' + (p.enabled === false ? ' is-off' : '') + '" data-profile="' + esc(p.id) + '">' +
-        '<header class="st-svc-top">' +
-          '<label class="st-svc-enable"><input type="checkbox" data-act="toggle-profile" data-profile-id="' + esc(p.id) + '"' +
-            (p.enabled === false ? '' : ' checked') + '><span>' + esc(T('settings.model.enabled')) + '</span></label>' +
-          '<input class="st-input st-svc-title" type="text" spellcheck="false" autocomplete="off" ' +
-            'data-field="provider.name" data-profile-id="' + esc(p.id) + '" value="' + esc(p.name || '') + '" ' +
-            'placeholder="' + esc(MP.presetLabel(p.providerId)) + '" title="' + esc(T('settings.model.serviceName')) + '">' +
-          '<select class="st-select st-svc-preset" data-field="provider.providerId" data-profile-id="' + esc(p.id) + '">' +
-            presetOpts + '</select>' +
-          '<span class="' + (hasKey ? 'st-pill ok' : 'st-pill muted') + '" id="st-key-' + esc(p.id) + '">' +
-            esc(hasKey ? T('settings.model.apiKeySet') : T('settings.model.apiKeyMissing')) + '</span>' +
-          '<button type="button" class="st-btn sm" data-act="test-model" data-profile-id="' + esc(p.id) + '">' +
-            esc(T('settings.model.test')) + '</button>' +
-          '<button type="button" class="st-btn sm ghost" data-act="remove-profile" data-profile-id="' + esc(p.id) + '">' +
-            esc(T('settings.model.removeService')) + '</button>' +
-        '</header>' +
-        '<div class="st-svc-grid">' +
-          '<label class="st-svc-field"><span>' + esc(T('settings.model.baseUrl')) + '</span>' +
-            '<input class="st-input" type="text" spellcheck="false" autocomplete="off" data-field="provider.baseUrl" ' +
-              'data-profile-id="' + esc(p.id) + '" value="' + esc(p.baseUrl || '') + '" placeholder="https://…"></label>' +
-          '<div class="st-svc-field"><span>' + esc(T('settings.model.apiKey')) + '</span>' +
-            '<div class="st-input-row">' +
-              '<input class="st-input" type="' + (keyVisible ? 'text' : 'password') + '" spellcheck="false" autocomplete="off" ' +
-                'data-field="provider.apiKey" data-profile-id="' + esc(p.id) + '" placeholder="sk-…" value="' +
-                esc(p.apiKey || '') + '">' +
-              '<button type="button" class="st-btn sm" data-act="toggle-key">' +
-                esc(keyVisible ? T('settings.model.hideKey') : T('settings.model.showKey')) + '</button>' +
-            '</div></div>' +
-          '<div class="st-svc-field"><span>' + esc(T('settings.model.apiStyle')) + '</span>' +
-            '<div class="st-api-group">' + styleBtns + '</div></div>' +
-        '</div>' +
-        '<div class="st-svc-models">' +
-          '<div class="st-model-bar">' +
-            '<span id="st-disc-status-' + esc(p.id) + '" class="' + discoverStatusClass(disc) + '">' +
-              esc(discoverStatusText(disc)) + '</span>' +
-            '<button type="button" class="st-btn sm" data-act="refresh-models" data-profile-id="' + esc(p.id) + '"' +
-              (disc.loading ? ' disabled' : '') + '>' + esc(T('settings.model.refresh')) + '</button>' +
-          '</div>' +
-          '<div class="st-model-list" id="st-disc-list-' + esc(p.id) + '">' + discoveryListHtml(p) + '</div>' +
-          '<div class="st-picked" id="st-picked-' + esc(p.id) + '">' + pickedListHtml(p, active) + '</div>' +
-          '<div class="st-manual">' +
-            '<input class="st-input" type="text" spellcheck="false" autocomplete="off" data-manual-for="' + esc(p.id) + '" ' +
-              'placeholder="' + esc(T('settings.model.manualPlaceholder')) + '">' +
-            '<button type="button" class="st-btn sm" data-act="add-manual" data-profile-id="' + esc(p.id) + '">' +
-              esc(T('settings.model.addManual')) + '</button>' +
-            '<span id="st-test-model-' + esc(p.id) + '" class="st-pill muted" hidden></span>' +
-          '</div>' +
-        '</div>' +
-      '</section>'
-    );
+  function profileCardHtml(p, active) {
+    const id = esc(p.id), msg = k => esc(T('settings.model.' + k)), pid = `data-profile-id="${id}"`;
+    const field = (label, html) => `<label class="st-svc-field"><span>${msg(label)}</span>${html}</label>`;
+    const select = (prop, options, value) => `<select class="st-select" data-field="provider.${prop}" ${pid}>${options.map(([v,label]) => `<option value="${esc(v)}"${v===value?' selected':''}>${esc(label)}</option>`).join('')}</select>`;
+    const search = (side, label) => `<input type="search" class="st-input st-list-search" data-model-search="${side}" aria-label="${msg(label)}" placeholder="${msg(label)}" value="${esc(modelView[side])}">`;
+    const st = discoverState(p.id);
+    return `<section class="st-provider-editor" data-profile="${id}">
+      <header class="st-editor-head"><button class="st-model-icon" type="button" data-act="back-profiles" aria-label="${msg('back')}" title="${msg('back')}">‹</button>
+        <h3 data-edit-title>${esc(MP.profileLabel(p))}</h3><button type="button" class="st-btn sm" data-act="test-model" ${pid}>${msg('test')}</button>
+        <button type="button" class="st-btn sm ghost" data-act="remove-profile" ${pid}>${msg('removeService')}</button></header>
+      <span role="status" id="st-test-model-${id}" class="st-pill muted" hidden></span>
+      <div class="st-credentials">
+        ${field('providerType',select('providerId',PROVIDERS.map(x=>[x.id,x.label]),p.providerId))}
+        ${field('serviceName',`<input class="st-input" data-field="provider.name" ${pid} value="${esc(p.name)}" placeholder="${esc(MP.presetLabel(p.providerId))}">`)}
+        ${field('baseUrl',`<input class="st-input st-mono" data-field="provider.baseUrl" ${pid} value="${esc(p.baseUrl)}" placeholder="https://api.example.com/v1" spellcheck="false" autocomplete="off">`)}
+        ${field('apiStyle',select('apiStyle',API_STYLES.map(s=>[s,apiStyleLabel(s)]),p.apiStyle))}
+        <div class="st-key-field st-svc-field"><label for="st-edit-key">${msg('apiKey')}</label><div class="st-input-row">
+          <input id="st-edit-key" class="st-input st-mono" type="${keyVisible?'text':'password'}" data-field="provider.apiKey" ${pid} spellcheck="false" autocomplete="off" value="${esc(p.apiKey || '')}" placeholder="${p.apiKeySet?msg('apiKeySet'):'sk-…'}">
+          <button type="button" class="st-btn sm" data-act="toggle-key" aria-pressed="${keyVisible}">${msg(keyVisible?'hideKey':'showKey')}</button></div></div>
+      </div>
+      <div class="st-model-panes"><section class="st-model-tray"><header><h4>${msg('discovered')} <small class="st-count" data-available-count>${st.models.length}</small></h4>
+          <button type="button" class="st-btn sm ghost" data-act="refresh-models" ${pid} ${st.loading?'disabled':''}>${msg('refresh')}</button></header>
+        ${search('available','searchAvailable')}<div class="st-model-list" id="st-disc-list-${id}">${discoveryListHtml(p)}</div>
+        <p role="status" id="st-disc-status-${id}" class="${discoverStatusClass(st)}">${esc(discoverStatusText(st))}</p></section>
+        <section class="st-model-tray"><header><h4>${msg('chosen')} <small class="st-count">${p.models.length}</small></h4></header>
+        ${search('chosen','searchChosen')}<div class="st-picked" id="st-picked-${id}">${pickedListHtml(p,active)}</div>
+        <div class="st-manual"><input class="st-input st-mono" data-manual-for="${id}" spellcheck="false" value="${esc(modelView.manual)}" aria-label="${msg('manualPlaceholder')}" placeholder="${msg('manualPlaceholder')}"><button type="button" class="st-btn sm" data-act="add-manual" ${pid}>${msg('addManual')}</button></div></section>
+      </div></section>`;
   }
 
   /** 发现列表：点一下=勾选保存，再点=取消；元信息（CTX / OUT / 推理）照旧展示 */
@@ -775,7 +808,7 @@
     const parts = [];
     for (const row of disc.models) {
       const id = row.modelId;
-      if (!id) continue;
+      if (!id || !matchesModel(modelView.available, id, row.displayName)) continue;
       const on = saved.has(id);
       const bits = [];
       if (row.contextWindow) {
@@ -789,23 +822,26 @@
         '<button type="button" class="st-model-row' + (on ? ' is-active' : '') + '" role="checkbox" aria-checked="' +
           (on ? 'true' : 'false') + '" data-disc-toggle data-profile-id="' + esc(p.id) + '" data-model-id="' + esc(id) + '">' +
           '<span class="st-model-check">' + (on ? '✓' : '') + '</span>' +
-          '<span class="st-model-name">' + esc(row.displayName || id) +
-            (row.displayName && row.displayName !== id ? '<i class="st-model-id">' + esc(id) + '</i>' : '') +
+          '<span class="st-model-name" title="' + esc(id) + '">' + esc(id) +
+            (row.displayName && row.displayName !== id ? '<i class="st-model-id">' + esc(row.displayName) + '</i>' : '') +
           '</span>' +
           (bits.length ? '<span class="st-model-meta">' + esc(bits.join(' · ')) + '</span>' : '') +
         '</button>'
       );
     }
     if (!parts.length) {
-      const text = disc.loading
-        ? T('settings.model.discoverLoading')
-        : T('settings.model.discoverIdle');
+      const text = disc.models.length ? T('settings.model.noMatches') : disc.loading ? T('settings.model.discoverLoading') :
+        T(disc.source === 'ok' || disc.source === 'error' ? 'settings.model.manualHint' : 'settings.model.discoverIdle');
       parts.push('<div class="st-model-empty">' + esc(text) + '</div>');
     }
     return parts.join('');
   }
 
   /** 已保存模型：别名、设为默认、移除 */
+  function matchesModel(query, ...values) {
+    return values.some(v => String(v || '').toLowerCase().includes(query.trim().toLowerCase()));
+  }
+
   function pickedListHtml(p, active) {
     const models = p.models || [];
     if (!models.length) return '<div class="st-model-empty">' + esc(T('settings.model.noModels')) + '</div>';
@@ -815,10 +851,9 @@
         return (
           '<div class="st-picked-row' + (isActive ? ' is-active' : '') + '" data-picked-model data-profile-id="' +
             esc(p.id) + '" data-model-id="' + esc(m.id) + '">' +
-            '<span class="st-picked-main"><b>' + esc(m.name || m.id) + '</b>' +
-              (m.name ? '<i class="st-model-id">' + esc(m.id) + '</i>' : '') + '</span>' +
+            '<span class="st-picked-main"><b title="' + esc(m.id) + '">' + esc(m.id) + '</b></span>' +
             '<input class="st-input st-picked-alias" type="text" spellcheck="false" autocomplete="off" ' +
-              'placeholder="' + esc(T('settings.model.aliasPlaceholder')) + '" value="' + esc(m.name || '') + '" ' +
+              'aria-label="' + esc(T('settings.model.aliasPlaceholder') + ': ' + m.id) + '" placeholder="' + esc(T('settings.model.aliasPlaceholder')) + '" value="' + esc(m.name || '') + '" ' +
               'data-alias data-profile-id="' + esc(p.id) + '" data-model-id="' + esc(m.id) + '">' +
             '<button type="button" class="st-btn sm' + (isActive ? ' primary' : '') + '" data-act="activate-model" ' +
               'data-profile-id="' + esc(p.id) + '" data-model-id="' + esc(m.id) + '" aria-pressed="' +
@@ -844,11 +879,21 @@
     }
     const listEl = HQ('#st-disc-list-' + profileId);
     if (listEl && p) listEl.innerHTML = discoveryListHtml(p);
+    if (listEl) listEl.closest('.st-model-tray').querySelector('[data-available-count]').textContent = st.models.length;
     const refreshBtn = HQ('[data-act="refresh-models"][data-profile-id="' + profileId + '"]');
     if (refreshBtn) refreshBtn.disabled = !!st.loading;
   }
 
   /** 模型分区事件：发现列表勾选、别名输入走委托，重画后仍然有效 */
+  function filterChosen(pane) {
+    const list = pane.querySelector('.st-picked');
+    if (!list) return;
+    list.querySelector('[data-no-matches]')?.remove();
+    const rows = [...list.querySelectorAll('[data-picked-model]')];
+    for (const row of rows) row.hidden = !matchesModel(modelView.chosen, row.dataset.modelId, row.querySelector('[data-alias]').value);
+    if (rows.length && rows.every(row => row.hidden)) list.insertAdjacentHTML('beforeend', '<div class="st-model-empty" data-no-matches>' + esc(T('settings.model.noMatches')) + '</div>');
+  }
+
   function bindModelSection(pane) {
     if (!pane) return;
     if (!pane.dataset.modelBound) {
@@ -868,6 +913,13 @@
         setActive(raw.slice(0, at), raw.slice(at + 2));
       });
       pane.addEventListener('input', (e) => {
+        const side = e.target.dataset.modelSearch;
+        if (side) {
+          modelView[side] = e.target.value;
+          if (side === 'chosen') filterChosen(pane); else renderDiscoverInto(modelView.id);
+          return;
+        }
+        if (e.target.hasAttribute('data-manual-for')) modelView.manual = e.target.value;
         const alias = e.target.closest('[data-alias]');
         if (!alias) return;
         const profileId = alias.getAttribute('data-profile-id');
@@ -876,14 +928,13 @@
         const cur = currentDraft();
         const select = HQ('#st-active-model');
         if (select) select.innerHTML = activeOptionsHtml(cur, resolveActive(cur));
-        const main = alias.closest('.st-picked-row')?.querySelector('.st-picked-main b');
-        if (main) main.textContent = String(alias.value || '').trim() || modelId;
       });
     }
-    // 进入分区时把已有地址的服务各拉一次（命中 10 分钟缓存，不打服务商）
-    ((currentDraft() && currentDraft().providers) || []).forEach((p) => {
+    const p = profileById(currentDraft(), modelView.id);
+    if (p) {
+      filterChosen(pane);
       if (p.enabled !== false && p.baseUrl) scheduleDiscover(p.id);
-    });
+    }
   }
 
   function sectionNetwork(s) {
@@ -922,154 +973,6 @@
     );
   }
 
-  /* ---------------- 分区：扩展（技能 / MCP） ---------------- */
-
-  const ABS_PATH = /^(?:[a-zA-Z]:[\\/]|\\\\[^\\/]|\/)/;
-
-  function skillsToText(list) {
-    return (Array.isArray(list) ? list : []).join('\n');
-  }
-
-  /** @returns {{ok:true, value:string[]}|{ok:false, error:string}} */
-  function parseSkills(text) {
-    const value = [];
-    const lines = String(text || '').split(/\r?\n/);
-    for (let i = 0; i < lines.length; i += 1) {
-      const raw = lines[i].trim();
-      if (!raw) continue;
-      if (!ABS_PATH.test(raw)) {
-        return { ok: false, error: T('settings.extensions.skillsInvalid', { line: i + 1, value: raw }) };
-      }
-      // Windows 路径大小写不敏感，去重时统一一下
-      if (!value.some((v) => v.toLowerCase() === raw.toLowerCase())) value.push(raw);
-    }
-    return { ok: true, value };
-  }
-
-  function serversToText(obj) {
-    if (!obj || typeof obj !== 'object') return '';
-    return Object.keys(obj).length ? JSON.stringify(obj, null, 2) : '';
-  }
-
-  /** @returns {{ok:true, value:Record<string,unknown>}|{ok:false, error:string}} */
-  function parseServers(text) {
-    const raw = String(text || '').trim();
-    if (!raw) return { ok: true, value: {} };
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch (err) {
-      return { ok: false, error: T('settings.extensions.mcpInvalid', { error: err.message || String(err) }) };
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { ok: false, error: T('settings.extensions.mcpNotObject') };
-    }
-    return { ok: true, value: parsed };
-  }
-
-  function serverSummary(obj) {
-    const names = Object.keys(obj || {});
-    const off = names.filter((n) => obj[n] && obj[n].enabled === false).length;
-    return { total: names.length, off };
-  }
-
-  function serverChips(obj) {
-    const names = Object.keys(obj || {});
-    if (!names.length) return '<span class="st-pill muted">' + esc(T('settings.extensions.disabled')) + '</span>';
-    return names
-      .map((name) => {
-        const entry = obj[name] || {};
-        const off = entry.enabled === false;
-        const kind = typeof entry.command === 'string' ? 'stdio' : typeof entry.url === 'string' ? 'http' : '?';
-        return (
-          '<span class="st-chip' + (off ? ' is-off' : '') + '">' +
-            esc(name) + '<i>' + esc(kind) + '</i>' +
-          '</span>'
-        );
-      })
-      .join('');
-  }
-
-  function sectionExtensions(s) {
-    const skillsText = extError.skills ? extText.skills : skillsToText(s.skills);
-    const mcpText = extError.mcp ? extText.mcp : serversToText(s.mcpServers);
-    const sum = serverSummary(s.mcpServers);
-    const skillCount = (Array.isArray(s.skills) ? s.skills : []).length;
-
-    return (
-      '<h3 class="st-section-title">' + esc(T('settings.extensions.title')) + '</h3>' +
-      '<p class="st-section-desc">' + esc(T('settings.extensions.desc')) + '</p>' +
-      row(
-        T('settings.extensions.skills'),
-        '<textarea class="st-input st-textarea" rows="4" spellcheck="false" data-ext="skills" ' +
-          'placeholder="' + esc(T('settings.extensions.skillsPlaceholder')) + '">' + esc(skillsText) + '</textarea>' +
-        '<div id="st-ext-skills-error" class="st-help err">' + esc(extError.skills) + '</div>',
-        esc(T('settings.extensions.skillsHint'))
-      ) +
-      row(
-        T('settings.extensions.mcp'),
-        '<div class="st-ext-bar">' +
-          '<span class="st-chip-row" id="st-ext-servers">' + serverChips(s.mcpServers) + '</span>' +
-          '<span class="st-pill muted" id="st-ext-summary">' +
-            esc(T('settings.extensions.summary', { skills: skillCount, servers: sum.total })) +
-          '</span>' +
-        '</div>' +
-        '<textarea class="st-input st-textarea mono" rows="8" spellcheck="false" data-ext="mcp" ' +
-          'placeholder="' + esc(T('settings.extensions.mcpPlaceholder')) + '">' + esc(mcpText) + '</textarea>' +
-        '<div id="st-ext-mcp-error" class="st-help err">' + esc(extError.mcp) + '</div>',
-        esc(T('settings.extensions.mcpHint')) + '<br>' + esc(T('settings.extensions.mcpEnvHint'))
-      ) +
-      row('', '<span class="st-help">' + esc(T('settings.extensions.saveHint')) + '</span>', '')
-    );
-  }
-
-  /** 扩展分区的文本框：每次按键先解析，合法才写进 draft，非法只提示不回写 */
-  function bindExtensions(pane, ctx) {
-    const { getDraft, patch } = ctx;
-    pane.querySelectorAll('[data-ext]').forEach((el) => {
-      const kind = el.getAttribute('data-ext');
-      const errEl = HQ(kind === 'skills' ? '#st-ext-skills-error' : '#st-ext-mcp-error', pane);
-      const apply = () => {
-        const text = el.value;
-        extText[kind] = text;
-        const parsed = kind === 'skills' ? parseSkills(text) : parseServers(text);
-        if (parsed.ok) {
-          extError[kind] = '';
-          if (errEl) errEl.textContent = '';
-          patch(kind === 'skills' ? { skills: parsed.value } : { mcpServers: parsed.value });
-          if (kind === 'mcp') {
-            const chips = HQ('#st-ext-servers', pane);
-            if (chips) chips.innerHTML = serverChips(parsed.value);
-            const summary = HQ('#st-ext-summary', pane);
-            if (summary) {
-              const skills = (getDraft().skills || []).length;
-              summary.textContent = T('settings.extensions.summary', {
-                skills,
-                servers: Object.keys(parsed.value).length,
-              });
-            }
-          }
-        } else {
-          extError[kind] = parsed.error;
-          if (errEl) errEl.textContent = parsed.error;
-        }
-      };
-      el.addEventListener('input', apply);
-      el.addEventListener('change', apply);
-    });
-  }
-
-  /** 保存前挡一下：扩展配置有错就别落盘，否则用户以为存上了 */
-  function extensionError() {
-    if (extError.skills) return extError.skills;
-    if (extError.mcp) return extError.mcp;
-    const skills = parseSkills(skillsToText(draft.skills));
-    if (!skills.ok) return skills.error;
-    const servers = parseServers(serversToText(draft.mcpServers));
-    if (!servers.ok) return servers.error;
-    return '';
-  }
-
   function sectionAbout() {
     return (
       '<h3 class="st-section-title">' + esc(T('settings.about.title')) + '</h3>' +
@@ -1093,7 +996,12 @@
     language: sectionLanguage,
     model: sectionModel,
     network: sectionNetwork,
-    extensions: sectionExtensions,
+    skills: () => window.MW_EXTENSIONS_UI.skillsHtml(),
+    mcp: s => mcp().html(s),
+    book: () => '<h3 class="st-section-title">' + esc(bookPrefs.book?.title ?? T('settings.nav.book')) + '</h3>' +
+      (bookPrefs.book ? '<h4>' + esc(T('settings.book.skills')) + '</h4><p class="st-help">' + esc(T('settings.book.hint')) +
+        '</p><div data-book-skills>' + esc(T('common.loading')) + '</div>' : '<p class="st-help">' + esc(T('settings.book.none')) + '</p>'),
+    data: () => window.MW_LIBRARY_SETTINGS.transferHtml(),
     about: () => sectionAbout(),
   };
 
@@ -1101,6 +1009,9 @@
   function renderSection(section, rootEl, settings, onChange) {
     const render = RENDERERS[section];
     if (!rootEl || !render) return;
+    if (section === 'model' && !rootEl.dataset.modelBound) {
+      modelView = modelEditor(settings.providers?.length === 1 ? settings.providers[0].id : ''); keyVisible = false;
+    }
     rootEl.innerHTML = render(settings);
     // 让引导弹窗里的控件也走同一套事件
     const ctx = {
@@ -1113,7 +1024,6 @@
     };
     host = ctx;
     bindPane(rootEl, ctx);
-    if (section === 'extensions') bindExtensions(rootEl, ctx);
     if (section === 'model') bindModelSection(rootEl);
   }
 
@@ -1147,11 +1057,33 @@
     if (pane.dataset.section) paneScroll[pane.dataset.section] = pane.scrollTop;
     pane.dataset.section = active;
     pane.innerHTML = RENDERERS[active](draft);
-    const ctx = { getDraft: () => draft, patch: (p) => patchDraft(p), rerender: rerenderPane };
+    const ctx = { getDraft: () => draft, patch: p => {
+      patchDraft(p);
+      const appearance = Object.fromEntries(Object.entries(p).filter(([k]) => APPEARANCE.includes(k)));
+      if (Object.keys(appearance).length) persistAppearance(appearance);
+    }, rerender: rerenderPane };
     host = ctx;
     bindPane(pane, ctx);
-    if (active === 'extensions') bindExtensions(pane, ctx);
+    if (active === 'skills') window.MW_EXTENSIONS_UI.bindSkills(pane);
+    if (active === 'mcp') mcp().bind(pane,ctx);
     if (active === 'model') bindModelSection(pane);
+    if (active === 'book') bookPrefs.bind(pane);
+    if (active === 'data') window.MW_LIBRARY_SETTINGS.bindTransfer(pane, {
+      before: async importing => {
+        await appearanceWrite;
+        return !importing || (!globalDraftChanged() && !bookPrefs.dirty && !mcpPage?.dirty) ||
+          window.confirm(T('settings.data.discard'));
+      }, lock,
+      imported: async r => {
+        if (r.includeSettings) {
+          // The ZIP has already committed. Never write an old draft back, even if refresh fails.
+          try { MW.setSaved(await api.settings.get()); }
+          catch { window.location.reload(); return; }
+        }
+        draft = clone(SAVED); applySettings(SAVED); window.MW_APPLY_SETTINGS?.(clone(SAVED));
+        teardown(); await window.MW_REFRESH_LIBRARY?.();
+      },
+    });
     const remembered = paneScroll[active] || 0;
     pane.scrollTop = remembered;
     if (active === 'about') fillAbout();
@@ -1227,7 +1159,7 @@
         const val = el.parentElement.querySelector('.st-range-val');
         if (val) {
           val.textContent =
-            name === 'lineHeight' ? Number(value).toFixed(2) : name.includes('temperature') ? Number(value).toFixed(1) : value + 'px';
+            name === 'lineHeight' ? value.toFixed(2) : name.includes('temperature') ? value.toFixed(1) : name === 'fontSize' ? value + 'px' : String(value);
         }
         if (name === 'fontSize' || name === 'lineHeight') applySettings(getDraft());
       });
@@ -1256,6 +1188,8 @@
         if (act === 'toggle-key') {
           keyVisible = !keyVisible;
           rerender();
+        } else if (act === 'edit-profile' || act === 'back-profiles') {
+          showModelEditor(act === 'edit-profile' ? profileId : '');
         } else if (act === 'add-profile') {
           addProfile();
         } else if (act === 'remove-profile') {
@@ -1389,18 +1323,22 @@
 
   async function open(tab) {
     if (dialogEl) {
+      if (busy) return;
       selectSection(tab || active);
       return;
     }
     opener = document.activeElement;
-    SAVED = await loadSaved();
+    await appearanceWrite;
+    const snapshot = await loadSaved();
+    if (dialogEl) return;
+    SAVED = snapshot;
+    bookPrefs = window.MW_LIBRARY_SETTINGS.openBook(window.MW_BOOK_SETTINGS_CONTEXT?.());
     draft = clone(SAVED);
     keyVisible = false;
+    modelView = modelEditor('');
     active = SECTIONS.includes(tab) ? tab : 'appearance';
-    // 每次打开都是一次新的编辑会话：发现状态与扩展文本都重置
     resetDiscover();
-    extText = { skills: '', mcp: '' };
-    extError = { skills: '', mcp: '' };
+    mcpPage = null;
     Object.keys(paneScroll).forEach((k) => delete paneScroll[k]);
 
     backdrop = document.createElement('div');
@@ -1487,6 +1425,7 @@
     // 面板没了，任何还在飞的发现请求都要作废
     resetDiscover();
     host = null;
+    mcpPage = null;
     if (backdrop) backdrop.remove();
     backdrop = null;
     dialogEl = null;
@@ -1500,8 +1439,12 @@
     opener = null;
   }
 
-  function cancel() {
-    // 回滚即时预览
+  async function cancel() {
+    if (busy) return;
+    lock(true);
+    await appearanceWrite;
+    lock(false);
+    // Roll back only unsaved fields; appearance is already durable.
     draft = clone(SAVED);
     applySettings(SAVED);
     teardown();
@@ -1521,34 +1464,30 @@
   }
 
   async function save() {
-    // 扩展配置有语法错就不要落盘：用户以为存上了比报错更糟
-    const extErr = extensionError();
-    if (extErr) {
-      setSaveError(extErr);
-      if (window.MW_TOAST) window.MW_TOAST(extErr);
-      if (active !== 'extensions') selectSection('extensions');
-      return;
-    }
+    if (busy) return;
+    const mcpError = mcpPage?.finish(draft, patchDraft);
+    if (mcpError) { selectSection('mcp'); setSaveError(mcpError); return; }
+    if (active === 'mcp') rerenderPane();
     if (!api?.settings?.set) {
       setSaveError('设置接口不可用');
       return;
     }
 
-    // providers / activeModel / model 一起提交（主进程校验 providers 并回快照）
-    const payload = clone(draft);
-    const built = MP.buildModelPayload({ ...payload, activeModel: resolveActive(payload) });
-    payload.providers = built.providers;
-    payload.activeModel = built.activeModel;
-    payload.model = built.model;
-    // skills / mcpServers 一定是整理过的形状
-    payload.skills = parseSkills(skillsToText(payload.skills)).value || [];
-    payload.mcpServers = parseServers(serversToText(payload.mcpServers)).value || {};
-
     const saveBtn = HQ('.st-foot [data-act="save"]');
     if (saveBtn) saveBtn.disabled = true;
     try {
-      const saved = await api.settings.set(payload);
-      SAVED = hydrate(saved || payload);
+      lock(true);
+      const notify = window.MW_AI?.prepareSwitchNotice?.(SAVED);
+      await appearanceWrite;
+      if (globalDraftChanged()) {
+        const payload = clone(draft);
+        Object.assign(payload, MP.buildModelPayload({ ...payload, activeModel: resolveActive(payload) }));
+        for (const k of APPEARANCE) delete payload[k]; // already persisted independently
+        delete payload.skills; // obsolete configurable paths
+        SAVED = hydrate(await api.settings.set(payload));
+        notify?.(SAVED);
+      }
+      await bookPrefs.save();
       draft = clone(SAVED);
       applySettings(SAVED);
       window.MW_APPLY_SETTINGS?.(clone(SAVED));
@@ -1559,17 +1498,14 @@
       setSaveError(msg);
       if (window.MW_TOAST) window.MW_TOAST(msg);
     } finally {
+      lock(false);
       if (saveBtn) saveBtn.disabled = false;
     }
   }
 
   /* ---------------- 顶部栏入口 ---------------- */
 
-  const GEAR_SVG =
-    '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">' +
-    '<circle cx="8" cy="8" r="2.1"/>' +
-    '<path d="M8 1.9v1.5M8 12.6v1.5M12.3 3.7l-1.06 1.06M4.76 11.24 3.7 12.3M14.1 8h-1.5M3.4 8H1.9M12.3 12.3l-1.06-1.06M4.76 4.76 3.7 3.7"/>' +
-    '</svg>';
+  const GEAR_SVG = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24"><use href="#icon-settings"/></svg>';
 
   function injectButton() {
     if (document.getElementById('btn-settings')) return true;
@@ -1581,6 +1517,7 @@
     btn.id = 'btn-settings';
     btn.type = 'button';
     btn.title = T('settings.title') + '（Ctrl+,）';
+    btn.setAttribute('aria-label', T('settings.title'));
     btn.innerHTML = GEAR_SVG;
     btn.addEventListener('click', () => open());
     if (anchor && anchor.parentElement === group) group.insertBefore(btn, anchor);
@@ -1633,9 +1570,7 @@
     setSaved(s) {
       SAVED = hydrate(s || {});
       draft = clone(SAVED);
-      // 设置整体换了（引导 / 外部保存），扩展文本与发现状态跟着重置
-      extText = { skills: '', mcp: '' };
-      extError = { skills: '', mcp: '' };
+      mcpPage = null;
     },
     onChange(fn) {
       if (typeof fn === 'function') changeListeners.push(fn);

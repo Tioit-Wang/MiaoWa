@@ -1,7 +1,7 @@
 {
   "name": "miaowa",
   "productName": "MiaoWa",
-  "version": "0.1.0",
+  "version": "0.1.0-beta.1",
   "description": "妙蛙写作 — 本地优先的小说工作台（Electron + Rust + pi-sdk）",
   "private": true,
   "type": "module",
@@ -27,7 +27,7 @@
     "node": ">=22.19.0"
   },
   "devDependencies": {
-    "electron": "43.4.1",
+    "electron": "43.6.0",
     "electron-builder": "26.15.3"
   },
   "dependencies": {
@@ -35,7 +35,9 @@
     "@earendil-works/pi-ai": "1.5.2",
     "@earendil-works/pi-coding-agent": "1.5.2",
     "@earendil-works/pi-mcp": "1.5.2",
+    "marked": "18.0.11",
     "sanitize-html": "2.18.2",
+    "semver": "7.7.4",
     "yauzl": "3.4.0",
     "yazl": "3.3.1"
   }

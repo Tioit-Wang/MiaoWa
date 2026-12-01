@@ -1,6 +1,6 @@
 /* ============================================================
    src/main/ai/extensions.js 的测试
-   - 配置校验（结构非法抛错、绝对路径、命名空间冲突）
+   - 配置校验（忽略旧技能路径、MCP 结构非法抛错、命名空间冲突）
    - ${ENV} 展开与 stdio 环境变量白名单（不无条件下传宿主凭据）
    - 技能：默认全禁用，只注册「本书启用清单」里的技能 + skill_read
    - skill_create：仅本书启用 create-skill 时提供，不覆盖、不自动启用
@@ -37,6 +37,7 @@ const STDIO_SERVER_CONFIG = {
 function tempSkills(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'miaowa-skills-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.cpSync(SKILLS_DIR, path.join(dir, 'skills'), { recursive: true });
   return { dir, store: ProjectSkills(dir) };
 }
 
@@ -59,19 +60,11 @@ function textOf(result) {
 }
 
 /* ---------------- 配置校验 ---------------- */
-test('validateExtensions：缺省得到空的 skills 与 mcpServers', () => {
-  assert.deepEqual(validateExtensions(), { skills: [], mcpServers: {} });
-  assert.deepEqual(validateExtensions({}), { skills: [], mcpServers: {} });
-  assert.deepEqual(validateExtensions({ skills: [], mcpServers: {} }), { skills: [], mcpServers: {} });
-});
-
-test('validateExtensions：技能路径必须是绝对路径，并去重保序', () => {
-  assert.throws(() => validateExtensions({ skills: ['relative/dir'] }), /绝对路径/);
-  assert.throws(() => validateExtensions({ skills: 'nope' }), /skills 必须是数组/);
-  assert.throws(() => validateExtensions({ skills: [42] }), /必须是字符串路径/);
-
-  const result = validateExtensions({ skills: [SKILLS_DIR, `${SKILLS_DIR}${path.sep}`, '  '] });
-  assert.deepEqual(result.skills, [path.resolve(SKILLS_DIR)]);
+test('validateExtensions：只校验 MCP；旧版技能路径（即使格式非法）一律忽略', () => {
+  assert.deepEqual(validateExtensions(), { mcpServers: {} });
+  for (const skills of [[SKILLS_DIR], ['relative/dir'], 'nope', [42], null]) {
+    assert.deepEqual(validateExtensions({ skills }), { mcpServers: {} });
+  }
 });
 
 test('validateExtensions：mcpServers 结构非法直接抛错', () => {
@@ -157,8 +150,10 @@ test('stdioEnvironment：只带白名单系统变量 + 用户声明的 env', () 
 });
 
 /* ---------------- 技能：默认全禁用 ---------------- */
-test('技能：没打开作品时一个技能都不注册，settings.skills 只算发现目录', async () => {
-  const session = await openExtensions({ skills: [SKILLS_DIR] });
+test('技能：没打开作品时一个技能都不注册，即使有库或旧 settings.skills', async (t) => {
+  const { store } = tempSkills(t);
+  store.set('book-one', ['writing-style']);
+  const session = await openExtensions({ skills: [SKILLS_DIR] }, undefined, { projectSkills: store, bookId: null });
   try {
     assert.deepEqual(session.enabledSkills, [], 'enabledSkills 必须是空数组');
     assert.equal(session.prompt, '');
@@ -171,7 +166,7 @@ test('技能：没打开作品时一个技能都不注册，settings.skills 只�
 
 test('技能：本书没启用任何技能时也不注册', async (t) => {
   const { store } = tempSkills(t);
-  const session = await openExtensions({ skills: [SKILLS_DIR] }, undefined, {
+  const session = await openExtensions({}, undefined, {
     projectSkills: store,
     bookId: 'book-one',
   });
@@ -186,8 +181,8 @@ test('技能：本书没启用任何技能时也不注册', async (t) => {
 
 test('技能：只注册本书明确启用的技能，skill_read 按名字读取', async (t) => {
   const { store } = tempSkills(t);
-  store.set('book-one', ['writing-style'], [SKILLS_DIR]);
-  const session = await openExtensions({ skills: [SKILLS_DIR] }, undefined, {
+  store.set('book-one', ['writing-style']);
+  const session = await openExtensions({}, undefined, {
     projectSkills: store,
     bookId: 'book-one',
   });
@@ -209,7 +204,7 @@ test('技能：只注册本书明确启用的技能，skill_read 按名字读取
     assert.ok(text.includes('写作口吻规范'), '应返回技能正文');
     assert.ok(text.includes('name: writing-style') || text.includes('writing-style'));
     assert.equal(result.details.name, 'writing-style');
-    assert.equal(result.details.path, path.join(SKILLS_DIR, 'writing-style', 'SKILL.md'));
+    assert.equal(result.details.path, path.join(store.dir, 'writing-style', 'SKILL.md'));
 
     assert.deepEqual(session.warnings, []);
   } finally {
@@ -217,39 +212,54 @@ test('技能：只注册本书明确启用的技能，skill_read 按名字读取
   }
 });
 
-test('技能：disable-model-invocation 的技能既不能启用，也读不到', async (t) => {
+test('仅用户调用的技能已安装、可按书启用，但猜名字也不能从模型工具读取', async (t) => {
   const { store } = tempSkills(t);
-  assert.throws(
-    () => store.set('book-one', ['internal-notes'], [SKILLS_DIR]),
-    /没有名为「internal-notes」/
-  );
+  const catalog = store.list(null).skills.find(s => s.name === 'internal-notes');
+  assert.equal(catalog.disableModelInvocation, true);
+  assert.equal(Object.hasOwn(catalog, 'enabled'), false);
+  const saved = store.set('book-one', ['internal-notes', 'writing-style']);
+  assert.deepEqual(saved.skills.find(s => s.name === catalog.name), { ...catalog, enabled: true });
+  assert.equal(store.list('book-two').skills.find(s => s.name === catalog.name).enabled, false);
+  const session = await openExtensions({}, undefined, { projectSkills: store, bookId: 'book-one' });
+  t.after(() => session.close());
+  assert.deepEqual(session.enabledSkills, ['writing-style']);
+  assert.ok(!session.prompt.includes(catalog.name) && !session.prompt.includes(catalog.description));
+  await assert.rejects(() => call(session.tools, 'skill_read', { name: catalog.name, explicit: true }), /没有名为/);
+  assert.match(store.readExplicit('book-one', catalog.name).text, /# 内部备忘/);
+  assert.throws(() => store.readExplicit('book-two', catalog.name), /关闭|不可用/);
+});
 
-  store.set('book-one', ['writing-style'], [SKILLS_DIR]);
-  const session = await openExtensions({ skills: [SKILLS_DIR] }, undefined, {
-    projectSkills: store,
-    bookId: 'book-one',
-  });
-  try {
-    await assert.rejects(
-      () => call(session.tools, 'skill_read', { name: 'internal-notes' }),
-      /没有名为「internal-notes」/
-    );
-  } finally {
-    await session.close();
-  }
+test('修改可见性后，旧会话的模型读取和 create-skill 写入权限立即失效', async (t) => {
+  const { store } = tempSkills(t);
+  store.set('book', ['create-skill']);
+  const opts = { projectSkills: store, bookId: 'book' };
+  const session = await openExtensions({}, undefined, opts);
+  t.after(() => session.close());
+  assert.ok(session.tools.some(t => t.name === 'skill_create'));
+  const file = path.join(store.dir, 'create-skill', 'SKILL.md');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('name: create-skill', 'disable-model-invocation: true\nname: create-skill'));
+  assert.deepEqual(session.modelView(), { prompt: '', read: false, create: false });
+  await assert.rejects(() => call(session.tools, 'skill_read', { name: 'create-skill' }), /不可用/);
+  assert.match(store.readExplicit('book', 'create-skill').text, /# 创建本地技能/);
+  await assert.rejects(() => call(session.tools, 'skill_create', { name: 'forbidden', description: 'd', body: 'b' }), /模型调用权限/);
+  assert.equal(fs.existsSync(path.join(store.dir, 'forbidden')), false);
+  const reopened = await openExtensions({}, undefined, opts);
+  t.after(() => reopened.close());
+  assert.deepEqual(reopened.tools, []);
+  assert.equal(reopened.prompt, '');
 });
 
 test('技能：只认已启用且已发现的名字，路径样子的输入一律拒绝', async (t) => {
   const { store } = tempSkills(t);
-  store.set('book-one', ['writing-style'], [SKILLS_DIR]);
-  const session = await openExtensions({ skills: [SKILLS_DIR] }, undefined, {
+  store.set('book-one', ['writing-style']);
+  const session = await openExtensions({}, undefined, {
     projectSkills: store,
     bookId: 'book-one',
   });
   try {
     for (const attempt of [
       { name: '../skills/writing-style/SKILL.md' },
-      { name: path.join(SKILLS_DIR, 'writing-style', 'SKILL.md') },
+      { name: path.join(store.dir, 'writing-style', 'SKILL.md') },
       { name: 'SKILL.md' },
       { name: 'continuity-check' },
       { name: '' },
@@ -264,14 +274,14 @@ test('技能：只认已启用且已发现的名字，路径样子的输入一�
 
 test('技能：禁用后旧会话立刻不能再调用', async (t) => {
   const { store } = tempSkills(t);
-  store.set('book-one', ['writing-style'], [SKILLS_DIR]);
-  const session = await openExtensions({ skills: [SKILLS_DIR] }, undefined, {
+  store.set('book-one', ['writing-style']);
+  const session = await openExtensions({}, undefined, {
     projectSkills: store,
     bookId: 'book-one',
   });
   try {
     await call(session.tools, 'skill_read', { name: 'writing-style' });
-    store.set('book-one', [], [SKILLS_DIR]);
+    store.set('book-one', []);
     await assert.rejects(
       () => call(session.tools, 'skill_read', { name: 'writing-style' }),
       /关闭/
@@ -281,22 +291,32 @@ test('技能：禁用后旧会话立刻不能再调用', async (t) => {
   }
 });
 
-test('技能：额外发现目录不存在时安静跳过，只留一条 warning', async (t) => {
+test('旧清单里的外部技能即使仍在 settings.skills 里，也不会加载', async (t) => {
   const { store } = tempSkills(t);
-  const missing = path.join(FIXTURES, 'no-such-skills');
-  const session = await openExtensions({ skills: [missing] }, undefined, {
-    projectSkills: store,
-    bookId: 'book-one',
+  fs.rmSync(path.join(store.dir, 'writing-style'), { recursive: true });
+  fs.writeFileSync(store.manifestFile, JSON.stringify({ 'book-one': ['writing-style'] }));
+  const session = await openExtensions({ skills: [SKILLS_DIR, path.join(FIXTURES, 'missing')] }, undefined, {
+    projectSkills: store, bookId: 'book-one',
   });
-  try {
-    assert.equal(session.prompt, '');
-    assert.deepEqual(session.tools.map((tool) => tool.name), []);
-    assert.deepEqual(session.warnings, [
-      { kind: 'skill', name: path.resolve(missing), message: '技能路径不存在，已跳过' },
-    ]);
-  } finally {
-    await session.close();
-  }
+  t.after(() => session.close());
+  assert.deepEqual(session.enabledSkills, []);
+  assert.deepEqual(session.tools, []);
+  assert.deepEqual(session.warnings, []);
+});
+
+test('skill_read 不使用旧会话路径，目录被换成链接后不会读到库外', async (t) => {
+  const { store } = tempSkills(t);
+  const original = path.join(store.dir, 'writing-style');
+  store.set('book-one', ['writing-style']);
+  const session = await openExtensions({}, undefined, { projectSkills: store, bookId: 'book-one' });
+  t.after(() => session.close());
+  // 同名技能仍可发现，但旧路径已是指向库外的 junction。
+  fs.renameSync(original, path.join(store.dir, 'moved'));
+  fs.symlinkSync(path.join(SKILLS_DIR, 'writing-style'), original, 'junction');
+  const result = await call(session.tools, 'skill_read', { name: 'writing-style' });
+  assert.equal(result.details.path, path.join(store.dir, 'moved', 'SKILL.md'));
+  fs.rmSync(path.join(store.dir, 'moved'), { recursive: true });
+  await assert.rejects(() => call(session.tools, 'skill_read', { name: 'writing-style' }), /关闭|不可用/);
 });
 
 /* ---------------- skill_create ---------------- */

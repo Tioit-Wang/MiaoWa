@@ -161,8 +161,6 @@ export async function testConnection(settings, apiKey, { timeoutMs = 25000, fetc
 /** 把常见的上游错误翻成人话。顺序有讲究：余额/额度的正文里也带 403/429，得先判。 */
 export function humanizeError(msg) {
   const text = String(msg || '');
-  if (/\bERR_HTTP2_PROTOCOL_ERROR\b/i.test(text))
-    return 'HTTP/2 传输中断（ERR_HTTP2_PROTOCOL_ERROR）。请对照运行日志检查代理或模型网关；重试前先确认工具是否已执行。';
   if (/insufficient|balance|quota|exceeded your current quota|insufficient_quota|余额|额度/i.test(text))
     return '账户余额不足或额度用尽，请到服务商后台充值';
   if (/401|unauthorized|invalid.*api.*key|incorrect api key|auth.*fail/i.test(text)) return 'API Key 无效或已过期（401）';

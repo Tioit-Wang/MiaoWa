@@ -7,7 +7,7 @@
    - 技能文件只存在 dataDir/skills/<name>/SKILL.md，不散落别处。
    - 启用清单按作品 id 单独存一个小文件（dataDir/skills/.enabled.json），
      与正文章节完全分开：不写书稿、不碰 settings.json、不并发写正文。
-   - 全局 settings.skills 只是「额外发现目录」，用来发现技能，不代表启用。
+   - 不读取旧版 settings.skills 里的路径，也不迁移、修改外部技能文件。
    - 默认全禁用：没打开作品、没写过清单的作品，一律没有任何启用技能。
    - 技能名按 Agent Skills 规范校验（小写字母 / 数字 / 连字符），
      所有写盘路径都做词法 + 符号链接双重越界检查；已存在就不覆盖。
@@ -18,7 +18,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadSkills } from '@earendil-works/pi-coding-agent';
+import { randomUUID } from 'node:crypto';
+import { parseFrontmatter } from '@earendil-works/pi-coding-agent';
 
 /** 内置技能：只在本书启用它之后才允许模型新建技能 */
 export const CREATE_SKILL_NAME = 'create-skill';
@@ -46,16 +47,25 @@ function errorMessage(error) {
 /** target 是否在 root 之内（都应是已 realpath 的绝对路径） */
 function isWithin(root, target) {
   if (!root || !target) return false;
-  if (target === root) return true;
-  return target.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
+  const rel = path.relative(root, target);
+  return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
 }
 
-function realpathOrNull(target) {
-  try {
-    return fs.realpathSync(target);
-  } catch {
-    return null;
-  }
+function skillMetadata(file, text) {
+  const { frontmatter } = parseFrontmatter(text);
+  if (typeof frontmatter.description !== 'string' || !frontmatter.description.trim()) return null;
+  const name = validateSkillName(frontmatter.name || path.basename(path.dirname(file)));
+  return { name, description: frontmatter.description,
+    ...(frontmatter['disable-model-invocation'] === true ? { disableModelInvocation: true } : {}) };
+}
+
+function limitSkillText(text) {
+  const bytes = Buffer.from(text, 'utf8');
+  if (bytes.length <= MAX_BODY_BYTES) return text;
+  const suffix = '\n\n[技能文件过长，已截断]';
+  let end = MAX_BODY_BYTES - Buffer.byteLength(suffix);
+  while ((bytes[end] & 0xc0) === 0x80) end--; // 不在 UTF-8 字符中间截断
+  return bytes.toString('utf8', 0, end) + suffix;
 }
 
 /** 作品 id → 清单键；不是合法 id 就返回 null（= 没有打开作品，一切不启用） */
@@ -74,23 +84,6 @@ function requireBookKey(bookId) {
   const key = bookKey(bookId);
   if (!key) throw new Error('作品 ID 不合法，无法保存技能启用清单。');
   return key;
-}
-
-/** 额外发现目录：只接受绝对路径，其余静默忽略（settings.skills 已校验过） */
-function normalizeExtraPaths(extraPaths) {
-  if (!Array.isArray(extraPaths)) return [];
-  const out = [];
-  const seen = new Set();
-  for (const raw of extraPaths) {
-    if (typeof raw !== 'string') continue;
-    const value = raw.trim();
-    if (!value || !path.isAbsolute(value)) continue;
-    const key = path.resolve(value);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(key);
-  }
-  return out;
 }
 
 /* ------------------------------------------------------------
@@ -146,79 +139,6 @@ export function builtinSkillTemplate() {
   return builtinTemplateCache;
 }
 
-/* ------------------------------------------------------------
-   技能发现
-   ------------------------------------------------------------ */
-/**
- * 发现技能：本地库目录 + 额外发现目录（全局 settings.skills）。
- * 只收可被模型调用的技能（disable-model-invocation 的不列、也不可启用）；
- * 解析后的真实路径必须落在某个发现根之内，防止符号链接把技能指到库外。
- *
- * @param {string} directory 本地技能库（dataDir/skills）
- * @param {string[]} [extraPaths] 额外发现目录 / .md 文件
- * @param {{warnLocal?: boolean}} [options]
- * @returns {{skills: {name: string, description: string, filePath: string, local: boolean}[], warnings: {kind:'skill', name:string, message:string}[]}}
- */
-export function discoverProjectSkills(directory, extraPaths = [], options = {}) {
-  const warnings = [];
-  const roots = [];
-  const seen = new Set();
-  const pushRoot = (value) => {
-    const key = path.resolve(value);
-    if (seen.has(key)) return;
-    seen.add(key);
-    roots.push(key);
-  };
-  if (typeof directory === 'string' && directory.trim()) pushRoot(directory);
-  for (const extra of normalizeExtraPaths(extraPaths)) {
-    if (!fs.existsSync(extra)) {
-      warnings.push({ kind: 'skill', name: extra, message: '技能路径不存在，已跳过' });
-      continue;
-    }
-    pushRoot(extra);
-  }
-
-  const present = roots.filter((root) => fs.existsSync(root));
-  if (!present.length) return { skills: [], warnings };
-
-  let loaded;
-  try {
-    loaded = loadSkills({
-      cwd: process.cwd(),
-      // includeDefaults 为 false 时 agentDir 只用于给来源打标签，给个稳定值即可
-      agentDir: path.join(process.cwd(), '.pi'),
-      skillPaths: present,
-      includeDefaults: false,
-    });
-  } catch {
-    for (const root of present) {
-      if (options.warnLocal || root !== path.resolve(directory || '')) {
-        warnings.push({ kind: 'skill', name: root, message: '技能加载失败，已跳过' });
-      }
-    }
-    return { skills: [], warnings };
-  }
-
-  const realRoots = present.map(realpathOrNull).filter(Boolean);
-  const localRoot = realpathOrNull(directory);
-  const skills = [];
-  const used = new Set();
-  for (const skill of Array.isArray(loaded?.skills) ? loaded.skills : []) {
-    if (skill?.disableModelInvocation) continue;
-    const real = realpathOrNull(skill.filePath);
-    // 符号链接逃逸：真实路径必须落在某个发现根里
-    if (!real || !realRoots.some((root) => isWithin(root, real))) continue;
-    if (used.has(skill.name)) continue;
-    used.add(skill.name);
-    skills.push({
-      name: String(skill.name),
-      description: String(skill.description || ''),
-      filePath: skill.filePath,
-      local: localRoot ? isWithin(localRoot, real) : false,
-    });
-  }
-  return { skills, warnings };
-}
 
 /* ------------------------------------------------------------
    本地技能库
@@ -233,34 +153,35 @@ class ProjectSkillStore {
 
   /* ---------------- 初始化 ---------------- */
 
-  /** 建库目录 + 安全预装 create-skill（已存在绝不覆盖；失败不致命） */
-  ensureLocal() {
-    try {
-      fs.mkdirSync(this.dir, { recursive: true });
-    } catch {
-      return false;
+  /** skills 本身必须是数据目录的普通子目录，不把链接的目的地当成新的信任根。 */
+  localRoot(create = false) {
+    if (!fs.lstatSync(this.dataDir).isDirectory()) throw new Error('技能库的数据目录不能是链接。');
+    const parent = fs.realpathSync(this.dataDir);
+    const root = path.join(parent, 'skills');
+    if (create && !fs.lstatSync(root, { throwIfNoEntry: false })) fs.mkdirSync(root);
+    if (!fs.lstatSync(this.dir).isDirectory() || path.relative(root, fs.realpathSync(this.dir)) !== '') {
+      throw new Error('技能目录不是数据目录下的普通目录，已拒绝访问。');
     }
-    try {
-      this.ensureBuiltin();
-    } catch {
-      /* 预装失败不该让技能库整个不可用 */
-    }
-    return true;
+    return root;
   }
 
-  ensureBuiltin() {
+  /** 返回供主进程打开的固定路径；预装失败不妨碍浏览。 */
+  ensureLocal() {
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    this.localRoot(true);
+    try { this.#ensureBuiltin(); } catch { /* 不覆盖或修复用户文件 */ }
+    return this.dir;
+  }
+
+  #ensureBuiltin() {
     const skillDir = path.join(this.dir, CREATE_SKILL_NAME);
     const file = path.join(skillDir, 'SKILL.md');
-    if (fs.existsSync(file)) return;
+    const entry = fs.lstatSync(skillDir, { throwIfNoEntry: false });
+    if (!entry) fs.mkdirSync(skillDir);
+    else if (!entry.isDirectory()) return;
+    if (!this.insideLocal(skillDir) || fs.lstatSync(file, { throwIfNoEntry: false })) return;
     const template = builtinSkillTemplate();
     if (!template) return;
-    try {
-      // 非递归 mkdir：目标已存在（含指向外部的符号链接）直接 EEXIST，不跟进去
-      fs.mkdirSync(skillDir);
-    } catch (error) {
-      if (error?.code !== 'EEXIST') throw error;
-    }
-    if (!this.insideLocal(skillDir)) return;
     try {
       // 'wx'：目标已存在就失败，绝不覆盖作者改过的技能
       fs.writeFileSync(file, template, { encoding: 'utf8', flag: 'wx' });
@@ -271,11 +192,50 @@ class ProjectSkillStore {
 
   /** 路径是否真的（解析符号链接后）落在本地技能库里 */
   insideLocal(target) {
-    const root = realpathOrNull(this.dir);
-    if (!root) return false;
-    const resolved = realpathOrNull(target);
-    if (!resolved) return false;
-    return isWithin(root, resolved);
+    return isWithin(this.localRoot(), fs.realpathSync(target));
+  }
+
+  /** 读取普通文件；打开后用同一个描述符读取，不重新跟随路径。 */
+  readLocalFile(file) {
+    const stat = fs.lstatSync(file, { bigint: true });
+    if (!stat.isFile() || !this.insideLocal(file)) throw new Error('技能文件不是库内普通文件。');
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+    try {
+      const opened = fs.fstatSync(fd, { bigint: true });
+      if (opened.dev !== stat.dev || opened.ino !== stat.ino || !this.insideLocal(file)) throw new Error('技能路径已改变。');
+      return fs.readFileSync(fd, 'utf8');
+    } finally { fs.closeSync(fd); }
+  }
+
+  /** 先检查再解析：不能把目录交给会递归跟随符号链接的加载器。 */
+  discover() {
+    const skills = [], warnings = [], seen = new Set();
+    const warn = (name, message) => warnings.push({ kind: 'skill', name, message });
+    const load = (file) => {
+      try {
+        const meta = skillMetadata(file, this.readLocalFile(file));
+        if (!meta || seen.has(meta.name)) return;
+        seen.add(meta.name);
+        skills.push({ ...meta, filePath: file });
+      } catch { warn(path.relative(this.dir, file), '技能文件无效或无法安全读取，已跳过'); }
+    };
+    const scan = (dir) => {
+      if (!fs.lstatSync(dir).isDirectory() || !this.insideLocal(dir)) return;
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      if (entries.some(e => e.name === 'SKILL.md' && e.isFile())) {
+        load(path.join(dir, 'SKILL.md'));
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+        const child = path.join(dir, entry.name);
+        if (entry.isSymbolicLink()) { warn(path.relative(this.dir, child), '不跟随技能链接，已跳过'); continue; }
+        if (entry.isDirectory()) scan(child);
+        else if (dir === this.dir && entry.isFile() && entry.name.endsWith('.md')) load(child);
+      }
+    };
+    try { scan(this.ensureLocal()); } catch { warn('skills', '无法安全读取固定技能目录'); }
+    return { skills, warnings };
   }
 
   /* ---------------- 启用清单 ---------------- */
@@ -283,12 +243,12 @@ class ProjectSkillStore {
   readManifest() {
     let raw;
     try {
-      raw = JSON.parse(fs.readFileSync(this.manifestFile, 'utf8'));
+      raw = JSON.parse(this.readLocalFile(this.manifestFile));
     } catch {
-      return {};
+      return Object.create(null);
     }
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-    const manifest = {};
+    const manifest = Object.create(null);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return manifest;
     for (const [key, value] of Object.entries(raw)) {
       if (!Array.isArray(value)) continue;
       const names = [];
@@ -303,9 +263,11 @@ class ProjectSkillStore {
   }
 
   writeManifest(manifest) {
-    fs.mkdirSync(this.dir, { recursive: true });
-    const tmp = `${this.manifestFile}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2), { encoding: 'utf8', mode: 0o600 });
+    this.localRoot();
+    const existing = fs.lstatSync(this.manifestFile, { throwIfNoEntry: false });
+    if (existing && !existing.isFile()) throw new Error('启用清单不是普通文件，不能覆盖。');
+    const tmp = `${this.manifestFile}.${randomUUID()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     fs.renameSync(tmp, this.manifestFile);
   }
 
@@ -318,19 +280,14 @@ class ProjectSkillStore {
 
   /* ---------------- 对外方法（同步） ---------------- */
 
-  /**
-   * 列出本地技能库与「当前作品」的启用状态。
-   * 同步返回；未打开作品、没写过清单 → 全部 enabled: false。
-   *
-   * @param {string|null|undefined} bookId
-   * @param {string[]} [extraPaths] 额外发现目录（全局 settings.skills）
-   * @returns {{directory: string, skills: {name: string, description: string, enabled: boolean}[]}}
-   */
-  list(bookId, extraPaths = []) {
-    const view = this.inspect(bookId, extraPaths);
+  /** 无作品时只返回全局目录；有作品时附上本书的启用状态。 */
+  list(bookId) {
+    const view = this.inspect(bookId);
     return {
       directory: view.directory,
-      skills: view.skills.map(({ name, description, enabled }) => ({ name, description, enabled })),
+      skills: view.skills.map(({ name, description, enabled, disableModelInvocation }) => ({ name, description,
+        ...(bookKey(bookId) ? { enabled } : {}), ...(disableModelInvocation ? { disableModelInvocation: true } : {}) })),
+      warnings: view.warnings,
     };
   }
 
@@ -340,15 +297,12 @@ class ProjectSkillStore {
    *
    * @param {string} bookId
    * @param {string[]} names
-   * @param {string[]} [extraPaths]
    * @returns {{directory: string, skills: {name: string, description: string, enabled: boolean}[]}}
    */
-  set(bookId, names, extraPaths = []) {
+  set(bookId, names) {
     const key = requireBookKey(bookId);
     if (!Array.isArray(names)) throw new Error('技能启用清单必须是字符串数组。');
-    this.ensureLocal();
-    const extra = normalizeExtraPaths(extraPaths);
-    const { skills } = discoverProjectSkills(this.dir, extra);
+    const { skills } = this.discover();
     const known = new Set(skills.map((skill) => skill.name));
     const wanted = [];
     for (const raw of names) {
@@ -361,7 +315,7 @@ class ProjectSkillStore {
     const manifest = this.readManifest();
     manifest[key] = wanted;
     this.writeManifest(manifest);
-    return this.list(bookId, extraPaths);
+    return this.list(bookId);
   }
 
   /**
@@ -369,11 +323,9 @@ class ProjectSkillStore {
    * 给 openExtensions 用，不是渲染层契约。
    *
    * @param {string|null|undefined} bookId
-   * @param {string[]} [extraPaths]
    */
-  inspect(bookId, extraPaths = []) {
-    this.ensureLocal();
-    const discovered = discoverProjectSkills(this.dir, extraPaths);
+  inspect(bookId) {
+    const discovered = this.discover();
     const key = bookKey(bookId);
     const enabled = new Set(key ? this.enabledNames(key) : []);
     const skills = discovered.skills.map((skill) => ({ ...skill, enabled: enabled.has(skill.name) }));
@@ -385,6 +337,20 @@ class ProjectSkillStore {
     };
   }
 
+  /** 模型工具和用户显式调用走不同入口；授权以调用时的书、清单和文件为准。 */
+  readEnabled(bookId, name) { return this.#readSkill(bookId, name, false); }
+  readExplicit(bookId, name) { return this.#readSkill(bookId, name, true); }
+
+  #readSkill(bookId, name, explicit) {
+    const skill = this.inspect(bookId).skills.find(s => s.name === name && s.enabled);
+    if (!skill || (!explicit && skill.disableModelInvocation)) throw new Error(`技能「${name}」已关闭或不可用。`);
+    const text = this.readLocalFile(skill.filePath);
+    // 文件可能在扫描后被编辑；校验的必须是将要注入模型的这一份内容。
+    const meta = skillMetadata(skill.filePath, text);
+    if (meta?.name !== name || (!explicit && meta.disableModelInvocation)) throw new Error(`技能「${name}」已变更或不可用。`);
+    return { text: limitSkillText(text), path: skill.filePath };
+  }
+
   /**
    * 新建一个本地技能：只写 dataDir/skills/<name>/SKILL.md。
    * - 仅当本书启用了 create-skill 才允许（每次调用现查，禁用后旧会话也立刻失效）
@@ -393,21 +359,23 @@ class ProjectSkillStore {
    *
    * @param {string} bookId
    * @param {{name?: unknown, description?: unknown, body?: unknown}} input
-   * @param {string[]} [extraPaths]
    * @returns {{name: string, description: string, path: string, directory: string, enabled: false}}
    */
-  create(bookId, input = {}, extraPaths = []) {
+  create(bookId, input = {}) {
     const key = requireBookKey(bookId);
-    this.ensureLocal();
-    if (!this.enabledNames(key).includes(CREATE_SKILL_NAME)) {
-      throw new Error('本作品没有启用 create-skill，不能新建技能。请先在设置 → 技能里为当前作品启用它。');
+    const view = this.inspect(key);
+    if (!view.skills.some(s => s.enabled && s.name === CREATE_SKILL_NAME && !s.disableModelInvocation)) {
+      throw new Error('本作品没有启用 create-skill 的模型调用权限，不能新建技能。');
     }
-    // 额外发现目录只用于发现，不参与写入
-    void extraPaths;
 
     const name = validateSkillName(input?.name);
     const description = validateSkillDescription(input?.description);
     const body = validateSkillBody(input?.body);
+    if (view.skills.some(skill => skill.name === name)) throw new Error(`技能「${name}」已存在，不能覆盖。`);
+    // 保留旧清单，但不让新建技能悄悄继承已经失效的同名授权（包括其他作品）。
+    if (Object.values(this.readManifest()).some(names => names.includes(name))) {
+      throw new Error(`技能名「${name}」仍在作品启用清单中，请换一个名字。`);
+    }
 
     const skillDir = path.join(this.dir, name);
     // 词法越界检查（name 已过规则，这里再兜一层）
@@ -422,11 +390,6 @@ class ProjectSkillStore {
       throw new Error(`创建技能目录失败：${errorMessage(error)}`);
     }
     if (!this.insideLocal(skillDir)) {
-      try {
-        fs.rmdirSync(skillDir);
-      } catch {
-        /* ignore */
-      }
       throw new Error('技能目录越界（疑似符号链接逃逸），已拒绝。');
     }
 

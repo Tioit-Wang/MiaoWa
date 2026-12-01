@@ -179,7 +179,6 @@
       network: { mode: net.mode, proxyUrl: net.proxyUrl },
     };
     // 扩展配置原样带上（结构由主进程再校验一遍）
-    if (Array.isArray(working.skills)) payload.skills = working.skills;
     if (working.mcpServers && typeof working.mcpServers === 'object') payload.mcpServers = working.mcpServers;
 
     const fail = (err) => {

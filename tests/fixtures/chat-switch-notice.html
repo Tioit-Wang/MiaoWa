@@ -1,0 +1,22 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="../../src/renderer/styles.css"><link rel="stylesheet" href="../../src/renderer/ai-panel.css">
+<div id="panel-ai"><div class="ai-head"></div><div id="ai-messages"></div></div><button id="btn-model"><span id="model-chip-name"></span></button><div id="model-menu" hidden></div><output id="result">PENDING</output>
+<script>
+const choices=[{id:'a',name:'A'},{id:'b',name:'B'}];let stored={providers:[{id:'p',name:'本地',providerId:'custom',enabled:true,models:choices}],activeModel:{providerId:'p',modelId:'a'},model:{thinkingLevel:'off'}};
+let n=0, failure=false, hold, waitForSave=false;
+window.miaowa={ai:{onEvent(){},createSession:async()=>({ok:true,session:{id:'s'+(++n)}})},settings:{get:async()=>structuredClone(stored),set:async patch=>{
+ if(failure) throw Error('offline');if(waitForSave)await new Promise(r=>hold=r);stored={...stored,...patch,model:{...stored.model,...patch.model}};return structuredClone(stored);
+}}};
+</script><script src="../../src/renderer/i18n.js"></script><script src="../../src/renderer/model-profiles-ui.js"></script><script src="../../src/renderer/library-settings.js"></script><script src="../../src/renderer/settings.js"></script><script src="../../src/renderer/ai-panel.js"></script><script src="../../src/renderer/model-picker.js"></script><script>
+(async()=>{
+ const q=s=>document.querySelector(s),all=s=>[...document.querySelectorAll(s)],click=s=>q(s).click();const tick=async()=>{for(let i=0;i<18;i++)await Promise.resolve();};
+ const check=(v,m)=>{if(!v)throw Error(m);}, count=()=>all('.chat-switch-notice').length;
+ MW_SETTINGS.setSaved(stored);MW_AI.mount();MW_MODEL_PICKER.mount();const pick=async selector=>{MW_MODEL_PICKER.open();click(selector);await tick();};
+ await pick('[data-model=b]');check(!count(),'outside session');await MW_AI.newSession();await pick('[data-model=b]');check(!count(),'same model');
+ await pick('[data-model=a]');const notice=q('#thread-s1 .chat-switch-notice');check(count()===1 && notice.textContent.includes('模型已切换至 本地 / A') && notice.textContent.includes('缓存') && notice.textContent.includes('积分'),'model change');check(getComputedStyle(notice).fontSize==='11px' && getComputedStyle(notice,'::before').borderTopWidth==='1px','small separator');
+ await pick('[data-think=high]');check(count()===2 && all('.chat-switch-notice')[1].textContent.includes('思考档位已切换至高'),'thinking');await pick('[data-think=high]');failure=true;await pick('[data-think=low]');failure=false;check(count()===2,'unchanged/failed write');
+ waitForSave=true;await pick('[data-model=b]');await MW_AI.newSession();waitForSave=false;hold();await tick();check(count()===3 && !q('#thread-s2 .chat-switch-notice'),'notice leaked to a different session');
+ await MW_SETTINGS.open('model');q('#st-active-model').value='p::a';q('#st-active-model').dispatchEvent(new Event('change',{bubbles:true}));await MW_SETTINGS.close();check(count()===3,'draft leaked');
+ await MW_SETTINGS.open('model');q('#st-active-model').value='p::a';q('#st-active-model').dispatchEvent(new Event('change',{bubbles:true}));click('[data-seg="model.thinkingLevel"] [data-value=low]');click('[data-act=save]');await tick();const combined=q('#thread-s2 .chat-switch-notice');check(count()===4 && combined.textContent.includes('模型已切换') && combined.textContent.includes('思考档位已切换至低'),'combined settings change');
+ q('#result').textContent='PASS';
+})().catch(e=>document.querySelector('#result').textContent=e.message);
+</script>

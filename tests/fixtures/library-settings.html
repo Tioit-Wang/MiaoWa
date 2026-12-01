@@ -1,0 +1,35 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="../../src/renderer/styles.css"><link rel="stylesheet" href="../../src/renderer/settings.css">
+<div id="shelf"></div><div class="doc"></div><div class="composer-shell"></div><output id="result">PENDING</output>
+<script>
+const q = s => document.querySelector(s), click = s => q(s).click();
+const check = (v,m) => { if (!v) throw Error(m); };
+let stored = {locale:'zh-CN',theme:'light',accent:'cinnabar',fontSize:17,lineHeight:1.9}, writes=[], enabled=[], refreshes=0, imports=0, approve=false;
+window.confirm = () => approve;
+window.MW_BOOK_SETTINGS_CONTEXT = () => ({id:'sample',title:'<我的书>'});
+window.MW_REFRESH_LIBRARY = () => { refreshes++; };
+window.miaowa = {
+  settings:{get:async()=>structuredClone(stored),set:async p=>{writes.push(p);await Promise.resolve();Object.assign(stored,p);return structuredClone(stored);}},
+  projectSkills:{list:async()=>({skills:[{name:'a',description:'<sample>',enabled:enabled.includes('a')}]}),set:async(id,names)=>{check(id==='sample','wrong book');enabled=names;}},
+  backup:{exportZip:async o=>{check(o.includeSettings,'missing settings flag');return {ok:false,canceled:true};},importZip:async()=>{imports++;stored.theme='sepia';return {ok:true,includeSettings:true,bookCount:2};}},
+  invoke:async(cmd,a)=>{if(cmd==='list_chapter_versions')return {total:21,items:(a.page===1?Array.from({length:20},(_,i)=>22-i):[1]).map(version=>({version,words:5,savedAt:'test'}))};
+    return {title:'章节',content:'<p>版本 '+a.version+'</p>'};}
+};
+</script>
+<script src="../../src/renderer/i18n.js"></script><script src="../../src/renderer/model-profiles-ui.js"></script><script src="../../src/renderer/library-settings.js"></script><script src="../../src/renderer/settings.js"></script><script src="../../src/renderer/chapter-diff.js"></script><script src="../../src/renderer/editor-tools.js"></script>
+<script>
+(async()=>{
+  const until=async fn=>{for(let i=0;i<100;i++){if(fn())return;await Promise.resolve();}throw Error('not ready: '+fn);};
+  const range=(key,v)=>{const el=q('[data-range='+key+']');el.value=v;el.dispatchEvent(new Event('input'));};
+  await MW_SETTINGS.open('language');click('[data-value=en]');click('[data-sec=appearance]');click('[data-theme-pick=dark]');click('[data-accent-pick=ink]');
+  for(const n of [18,19,20,22])range('fontSize',n);range('lineHeight',2.1);await MW_SETTINGS.close();
+  check(stored.theme==='dark' && stored.accent==='ink' && stored.fontSize===22 && stored.lineHeight===2.1 && stored.locale==='zh-CN','persisted wrong fields');
+  check(writes.every(p=>Object.keys(p).every(k=>['theme','accent','fontSize','lineHeight'].includes(k))),'draft leaked');check(getComputedStyle(q('.doc')).fontSize==='22px','editor font');
+  check(['body','#shelf','.composer-shell'].every(s=>getComputedStyle(q(s)).backgroundColor==='rgb(23, 24, 26)'),'global theme');
+  await MW_SETTINGS.open('book');await until(()=>q('[data-skill]'));check(q('#st-pane h3').textContent==='<我的书>','book title');const count=writes.length;click('[data-skill]');click('[data-sec=data]');click('[data-sec=book]');await until(()=>q('[data-skill]'));check(q('[data-skill]').checked,'lost book draft');click('[data-act=save]');await until(()=>!q('.st-dialog'));
+  check(enabled.join()==='a' && count===writes.length,'book save wrote unrelated preferences');
+  await MW_SETTINGS.open('language');click('[data-value=en]');click('[data-sec=data]');click('[data-with-settings]');click('[data-zip=export]');await until(()=>!q('.st-dialog').inert);check(q('[data-zip-status]').textContent.includes('Canceled'),'cancel');
+  click('[data-zip=import]');await until(()=>!q('.st-dialog').inert);check(imports===0,'import discarded a draft without confirmation');approve=true;click('[data-zip=import]');await until(()=>!q('.st-dialog'));check(refreshes===1 && document.documentElement.dataset.theme==='sepia' && stored.locale==='zh-CN','imported config or refresh');
+  await MW_EDITOR_TOOLS.history('sample','c1','测试');await until(()=>q('.chapter-version-preview ins'));click('[data-version="3"]');await until(()=>q('.book-dialog-status').textContent.startsWith('v1 → v3'));check(q('.chapter-version-preview del').textContent==='1' && q('.chapter-version-preview ins').textContent==='3','page boundary comparison');click('[data-version="1"]');await until(()=>q('.book-dialog-status').textContent.includes('初始版本'));check(!q('.chapter-version-preview del'),'initial version deletion');
+  q('#result').textContent='PASS';
+})().catch(e=>{q('#result').textContent=e.message;});
+</script>

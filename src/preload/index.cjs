@@ -17,6 +17,12 @@ contextBridge.exposeInMainWorld('miaowa', {
   openDataDir: () => ipcRenderer.invoke('app:openDataDir'),
   confirm: (opts) => ipcRenderer.invoke('dialog:confirm', opts),
 
+  // 文件路径和覆盖确认只在主进程的原生对话框中处理。
+  backup: {
+    exportZip: (options = {}) => ipcRenderer.invoke('backup:export', {includeSettings: options.includeSettings === true}),
+    importZip: () => ipcRenderer.invoke('backup:import'),
+  },
+
   /* 设置 */
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),
@@ -27,6 +33,7 @@ contextBridge.exposeInMainWorld('miaowa', {
   projectSkills: {
     list: (bookId) => ipcRenderer.invoke('project-skills:list', {bookId}),
     set: (bookId,names) => ipcRenderer.invoke('project-skills:set', {bookId,names}),
+    openDirectory: () => ipcRenderer.invoke('project-skills:openDirectory'),
   },
 
   /* AI */
@@ -36,6 +43,11 @@ contextBridge.exposeInMainWorld('miaowa', {
     createSession: (payload) => ipcRenderer.invoke('ai:session:create', payload || {}),
     deleteSession: (sessionId) => ipcRenderer.invoke('ai:session:delete', { sessionId }),
     history: (sessionId) => ipcRenderer.invoke('ai:session:history', { sessionId }),
+    list: (bookId) => ipcRenderer.invoke('ai:session:list', { bookId }),
+    restore: (sessionId, bookId) => ipcRenderer.invoke('ai:session:restore', { sessionId, bookId }),
+    update: (sessionId, bookId, patch) => ipcRenderer.invoke('ai:session:update',{sessionId,bookId,patch}),
+    forget: (sessionId, bookId) => ipcRenderer.invoke('ai:session:forget', { sessionId, bookId }),
+    closeBook: (bookId) => ipcRenderer.invoke('ai:session:close-book', { bookId }),
     setBook: (bookId) => ipcRenderer.invoke('ai:session:setBook', { bookId }),
     send: (payload) => ipcRenderer.invoke('ai:send', payload),
     abort: (sessionId) => ipcRenderer.invoke('ai:abort', { sessionId }),

@@ -1,0 +1,51 @@
+<!doctype html><meta charset="utf-8">
+<link rel="stylesheet" href="../../src/renderer/styles.css"><link rel="stylesheet" href="../../src/renderer/settings.css"><link rel="stylesheet" href="../../src/renderer/ai-panel.css">
+<script src="../../node_modules/marked/lib/marked.umd.js"></script><script src="../../src/renderer/chat-markdown.js"></script>
+<section id="panel-ai"><div id="ai-messages"></div></section><output id="result">PENDING</output>
+<script>
+let dispatch;
+window.miaowa = {ai: {onEvent(fn){dispatch = fn}, async createSession(){return {ok:true,session:{id:'s'}}}, async update(){return {ok:true}}, async list(){return {ok:true,sessions:[]}}, async restore(){return {ok:false,error:'unused'}}, async closeBook(){return {ok:true}}, async forget(){return {ok:true}}}};
+</script><script src="../../src/renderer/ai-panel.js"></script><script>
+(async () => {
+  const check = (ok, msg) => { if (!ok) throw new Error(msg); };
+  const send = (type, rest) => dispatch({sessionId:'s', type, ...rest});
+  const q = s => document.querySelector(s), all = s => [...document.querySelectorAll(s)];
+  MW_AI.mount(); await MW_AI.newSession(); send('user',{text:'改写'}); send('assistant:start');
+  send('assistant:thinking:start',{index:0}); send('assistant:thinking',{index:0,text:'计划'});
+  const thought = q('details.ai-thought'); check(thought.open && thought.textContent.includes('计划'),'thinking did not open live');
+  const a = {streamKey:'1:1',name:'chapter_write',label:'写入章节',preview:{target:'章节 · c1',area:'正文',lines:1,excerpt:'甲'}};
+  send('tool:input',a); check(!thought.open,'tool boundary did not close thinking');
+  thought.open = true; send('assistant:thinking:end',{index:0,text:'计划'});
+  check(thought.open,'late final overwrote manual expansion');
+  const b = {streamKey:'1:2',toolCallId:'B',name:'role_read',label:'读取角色',preview:{target:'角色 · 小明'}};
+  send('tool:input',b); a.toolCallId='A'; a.preview.lines=3; a.preview.excerpt='甲\n\n<img src=x>';
+  send('tool:input',a);
+  const rows=all('.tool-event'); check(rows.length===2 && rows[0].dataset.toolId==='A','late ID duplicated a row');
+  check(rows[0].textContent.includes('章节 · c1 · 正文 · 新文本 +3 行') && rows[0].dataset.state==='input','missing live edit');
+  check(!rows[0].querySelector('img') && !rows[0].querySelector('pre').hidden,'excerpt is HTML or invisible');
+  send('tool:input',{...a,ready:true}); check(rows[0].dataset.state==='ready','args done confused with success');
+  send('tool:start',a); send('tool:end',{...b,durationMs:7,isError:true,error:'未找到'});
+  check(rows[1].dataset.state==='error' && rows[1].querySelector('.tool-error').textContent==='未找到','missing tool error');
+  check(q('.reply-loading').textContent==='正在调用工具','parallel tool lost activity');
+  send('tool:end',{...a,durationMs:250}); check(rows[0].dataset.state==='success' && rows[0].querySelector('pre').hidden,'unfinished edit');
+  send('assistant:start'); send('assistant:thinking',{index:0,text:'复核'});
+  const second = all('.ai-thought').at(-1); send('assistant:thinking:end',{index:0,text:'复核'});
+  check(!second.open && all('.ai-thought').length===2 && thought.open,'thinking phase leaked across messages');
+  send('tool:start',{name:'library_list',toolCallId:'no-stream'});
+  send('assistant:error',{aborted:true}); send('idle');
+  check(all('.tool-event').at(-1).dataset.state==='stopped' && q('.reply-loading').hidden,'cancel left pending activity');
+  send('assistant:start'); send('assistant:thinking',{index:0,text:'未完成'}); send('idle');
+  check(!all('.ai-thought').at(-1).open,'run end left reasoning open');
+  send('assistant:start');send('assistant:thinking',{index:0,text:'**推'});send('assistant:thinking:end',{index:0,text:'**推敲**'});
+  const reasoning = all('.ai-thinking').at(-1);check(reasoning.querySelector('strong')?.textContent==='推敲','final reasoning Markdown');
+  send('assistant:delta',{text:'## 正文\n\n第一**'});send('assistant:delta',{text:'段**\n\n\n第二段\n\n- 项一\n- 项二\n\n'});
+  send('tool:start',{name:'chapter_read',toolCallId:'md'});
+  const reply = all('.ai-text').at(-1);check(reply.querySelector('h2')?.textContent==='正文' && reply.querySelector('strong')?.textContent==='段' && reply.querySelectorAll('li').length===2,'interleaved markdown lost');
+  check(reply.nextElementSibling?.classList.contains('turn-tools'),'tool reordered the reply');
+  const p=reply.querySelectorAll('p');check(p.length===2 && parseFloat(getComputedStyle(p[1]).marginTop)<5 && parseFloat(getComputedStyle(reply).lineHeight)<22,'paragraphs too loose');
+  for(const theme of ['light','sepia','dark']){document.documentElement.dataset.theme=theme;check(getComputedStyle(reply).color===getComputedStyle(document.body).color && getComputedStyle(reply).color!==getComputedStyle(reasoning).color,'reply/reasoning ink '+theme);}
+  send('assistant:delta',{text:'~~~js\n  x\n    y\n~~~\n\n<img src="noload">\n\n[unsafe](javascript:ignored) [web](https://example.org)'});send('assistant:end');
+  const tail=all('.ai-text').at(-1);check(tail.querySelector('pre code')?.textContent==='  x\n    y' && !tail.querySelector('img') && tail.querySelectorAll('a').length===1 && tail.querySelector('a').protocol==='https:','code whitespace or unsafe markup');
+  q('#result').textContent='PASS';
+})().catch(e => document.querySelector('#result').textContent='FAIL: '+e.message);
+</script>

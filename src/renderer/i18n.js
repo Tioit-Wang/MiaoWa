@@ -26,10 +26,12 @@
     settings: {
       title: '设置',
       subtitle: '偏好保存在本机，不上传。',
-      nav: { appearance: '外观', language: '语言', model: '模型', network: '网络', extensions: '扩展', about: '关于' },
+      nav: { appearance: '外观', language: '语言', model: '模型', network: '网络', skills: '技能', mcp: 'MCP 服务', book: '本书设置', data: '数据迁移', about: '关于' },
+      book: { skills: '书本技能', hint: '勾选要在本书中使用的技能，点保存生效。新发现的技能默认关闭。', none: '打开一本书后，可在这里配置它的技能。', empty: '没有发现可用技能。', changed: '当前书本已变更，请重新打开设置。' },
+      data: { discard: '导入成功后将放弃未保存的设置，继续吗？', desc: '使用妙蛙 ZIP 在同版本之间迁移，或从旧版本迁入新版本。', export: '导出 ZIP', import: '导入 ZIP', warning: 'ZIP 未加密，包含在架作品、历史版本、回收站稿件和每本书启用的技能名。请妥善保管。', include: '同时导出外观、语言和模型配置（不含密钥、代理、MCP 或本机技能路径）', clean: '只能导入到干净的书库：不能有作品、历史、回收站或书本技能记录。作品只新增；包内配置将覆盖本机的对应项目。导入成功将关闭设置，放弃尚未保存的草稿。', working: '等待操作完成…', canceled: '已取消，未修改数据。', imported: '导入完成，新增 {count} 本在架作品。', exported: '导出完成，共 {count} 本在架作品。' },
       save: '保存',
       cancel: '取消',
-      saveHint: '修改后点保存生效',
+      saveHint: '外观自动保存；其他设置请点保存',
       saved: '设置已保存',
 
       appearance: {
@@ -61,8 +63,9 @@
 
       model: {
         title: '模型',
-        desc: '可以接多个服务，每个服务挑几款模型；输入框里只列启用服务保存过的模型，切换后下一轮生效。',
-        services: '服务',
+        desc: '管理模型服务，以及写作助手使用的默认模型。',
+        services: '服务商', defaults: '默认模型与生成参数', back: '返回服务商列表', providerType: '服务类型',
+        chosen: '已选模型', searchAvailable: '搜索可用模型', searchChosen: '搜索已选模型', noMatches: '没有匹配的模型', modelCount: '{count} 个模型',
         servicesHint: '同一个类型可以加多个服务（例如两个自定义网关），用名字区分。',
         addService: '添加服务',
         removeService: '删除',
@@ -140,26 +143,12 @@
         direct: '直连',
       },
 
-      extensions: {
-        title: '扩展',
-        desc: '本地技能与 MCP 服务。保存后对新会话生效。',
-        skills: '技能目录',
-        skillsHint:
-          '这里的绝对路径只是发现目录，一行一个：会扫描其中带 SKILL.md 的技能，但不会因此对全书生效。要真正启用某个技能，到写作台右上角「本书」里勾选。模型只能按已发现的名字调用，拿不到任意文件权限。',
-        skillsPlaceholder: 'D:\\写作\\skills 或 /Users/you/skills（绝对路径）',
-        skillsEmpty: '还没有技能目录。留空则不给模型任何技能。',
-        skillsInvalid: '第 {line} 行不是绝对路径：{value}',
-        mcp: 'MCP 服务',
-        mcpHint:
-          'JSON 对象，键是服务名。stdio 用 command/args，HTTP 用 url/headers，enabled: false 可暂时禁用。只填可信配置，敏感值写成 ${ENV}，不要在这里贴明文密钥。',
-        mcpPlaceholder: '{"filesystem": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]}}',
-        mcpInvalid: 'MCP 配置不是合法 JSON：{error}',
-        mcpNotObject: 'MCP 配置必须是以服务名为键的 JSON 对象',
-        mcpEnvHint: '敏感值写 ${ENV}，由主进程从环境变量读取，不会写进设置文件。',
-        summary: '{skills} 个技能目录 · {servers} 个 MCP 服务',
-        enabled: '启用',
-        disabled: '已禁用',
-        saveHint: '保存后对新会话生效',
+      capabilities: {
+        manualOnly:'仅手动',
+        skills:'技能', skillsHint:'这里只列出已安装的技能。打开一本书，在「本书设置」中启用后，AI 才会按任务读取说明；也可在输入框键入 / 主动选择。', directory:'固定技能目录', open:'打开目录', installed:'已安装技能', loading:'正在读取技能库…', skillsEmpty:'暂无可用技能。将带 SKILL.md 的技能文件夹放入此目录后，重新进入本页。',
+        mcp:'MCP 服务', mcpHint:'管理写作助手可调用的外部工具。启用状态对所有书本有效；保存后供新会话使用。', configured:'我的服务', add:'添加服务', edit:'编辑服务', remove:'移除', removeQuestion:'移除此服务？', keep:'保留', enabled:'启用服务', search:'搜索服务名或说明', noMatches:'没有匹配的服务。', mcpEmpty:'尚未配置服务。可以添加本地进程或 HTTP 服务。',
+        formHint:'先选择传输方式，再填写连接信息。可先应用到列表，或直接点窗口底部的「保存」。', stdio:'本地进程 · stdio', http:'HTTP 服务', name:'服务标识', description:'说明（可选）', timeout:'请求超时（秒，可选）', command:'启动命令', cwd:'工作目录（可选）', args:'启动参数 · 每项一个', argument:'参数', env:'环境变量', url:'服务地址', headers:'请求头', key:'名称', value:'值', addRow:'添加一项', removeRow:'移除此项', discard:'返回，不应用', apply:'应用到列表',
+        trust:'本地命令以当前用户身份运行，仅添加可信服务。敏感值请引用环境变量，如 ${TOKEN}，不要填写明文密钥。', httpHint:'使用 Streamable HTTP。请求头中的凭据建议使用环境变量引用，如 Bearer ${TOKEN}。', badName:'服务标识只能包含字母、数字、下划线和短横线，且不能使用保留名。', duplicate:'服务标识或工具命名空间重复（短横线和下划线等价）。', badPair:'键名不能为空、重复或无效，请检查键值行。', badUrl:'请输入完整的 http:// 或 https:// 地址。', badCommand:'请填写本地服务的启动命令。', badTimeout:'超时必须是大于零的秒数。', bookCount:'已启用 {count} / {total}',
       },
 
       about: {
@@ -193,6 +182,9 @@
     },
 
     ai: {
+      modelChanged: '模型已切换至 {name}', thinkingChanged: '思考档位已切换至{level}',
+      leveloff: '关闭', levellow: '低', levelmedium: '中', levelhigh: '高',
+      switchCost: '下一轮生效，原有缓存可能失效，积分消耗可能增加。',
       placeholder: '描述你想要的改动，@ 引用设定，/ 使用命令',
       send: '发送',
       stop: '停止',
@@ -228,10 +220,12 @@
     settings: {
       title: 'Settings',
       subtitle: 'Preferences stay on this machine.',
-      nav: { appearance: 'Appearance', language: 'Language', model: 'Model', network: 'Network', extensions: 'Extensions', about: 'About' },
+      nav: { appearance: 'Appearance', language: 'Language', model: 'Model', network: 'Network', skills: 'Skills', mcp: 'MCP servers', book: 'Book settings', data: 'Data transfer', about: 'About' },
+      book: { skills: 'Book skills', hint: 'Select skills for this book and click Save. Newly discovered skills are off by default.', none: 'Open a book to configure its skills.', empty: 'No skills found.', changed: 'The current book changed. Reopen settings.' },
+      data: { discard: 'Discard unsaved settings if the import succeeds?', desc: 'Move a MiaoWa ZIP between matching versions or from an older version to a newer one.', export: 'Export ZIP', import: 'Import ZIP', warning: 'ZIPs are not encrypted. They include books, revision history, trashed manuscripts and enabled skill names.', include: 'Include appearance, language and model preferences (no keys, proxy, MCP or local skill paths)', clean: 'Import requires an empty library with no books, history, trash or book skill records. Books are added; included preferences replace their local counterparts. A successful import closes settings and discards unsaved drafts.', working: 'Waiting for operation…', canceled: 'Canceled. Nothing changed.', imported: 'Import complete: {count} books added to the shelf.', exported: 'Export complete: {count} books on the shelf.' },
       save: 'Save',
       cancel: 'Cancel',
-      saveHint: 'Changes apply after saving',
+      saveHint: 'Appearance saves automatically. Save other changes below.',
       saved: 'Settings saved',
 
       appearance: {
@@ -263,8 +257,9 @@
 
       model: {
         title: 'Model',
-        desc: 'Connect as many services as you like, pick a few models per service. The composer only lists models saved on enabled services; a switch applies on the next turn.',
-        services: 'Services',
+        desc: 'Manage model services and the default model used by the writing assistant.',
+        services: 'Providers', defaults: 'Default model and generation', back: 'Back to providers', providerType: 'Service type',
+        chosen: 'Selected models', searchAvailable: 'Search available models', searchChosen: 'Search selected models', noMatches: 'No matching models', modelCount: '{count} models',
         servicesHint: 'Add several services of the same kind (for example two custom gateways) and tell them apart by name.',
         addService: 'Add service',
         removeService: 'Delete',
@@ -341,26 +336,12 @@
         direct: 'Direct',
       },
 
-      extensions: {
-        title: 'Extensions',
-        desc: 'Local skills and MCP servers. Applies to new sessions after saving.',
-        skills: 'Skill folders',
-        skillsHint:
-          'These absolute paths are discovery folders only, one per line: SKILL.md files inside are indexed, which alone enables nothing for the book. To actually enable a skill, open 「本书」at the top right of the writing desk and tick it. The model can only call skills by discovered name and gets no general file access.',
-        skillsPlaceholder: 'C:\\writing\\skills or /Users/you/skills (absolute path)',
-        skillsEmpty: 'No skill folders yet. Left empty, the model gets no skills.',
-        skillsInvalid: 'Line {line} is not an absolute path: {value}',
-        mcp: 'MCP servers',
-        mcpHint:
-          'A JSON object keyed by server name. stdio uses command/args, HTTP uses url/headers, enabled: false disables an entry. Only add configurations you trust; write secrets as ${ENV}, never paste keys here.',
-        mcpPlaceholder: '{"filesystem": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]}}',
-        mcpInvalid: 'MCP config is not valid JSON: {error}',
-        mcpNotObject: 'MCP config must be a JSON object keyed by server name',
-        mcpEnvHint: 'Write secrets as ${ENV}. The main process reads them from the environment; they are never written to the settings file.',
-        summary: '{skills} skill folders · {servers} MCP servers',
-        enabled: 'Enabled',
-        disabled: 'Disabled',
-        saveHint: 'Applies to new sessions after saving',
+      capabilities: {
+        manualOnly:'Manual only',
+        skills:'Skills', skillsHint:'Installed skills are listed here. Enable a skill under Book settings before the assistant can read it on demand, or select it explicitly by typing / in the composer.', directory:'Fixed skill folder', open:'Open folder', installed:'Installed skills', loading:'Reading skill library…', skillsEmpty:'No skills found. Place a folder containing SKILL.md here, then revisit this page.',
+        mcp:'MCP servers', mcpHint:'Manage external tools available to the writing assistant. Enabled servers apply to all books in new sessions after saving.', configured:'My servers', add:'Add server', edit:'Edit server', remove:'Remove', removeQuestion:'Remove this server?', keep:'Keep', enabled:'Enable server', search:'Search name or description', noMatches:'No matching servers.', mcpEmpty:'No servers configured. Add a local process or HTTP server to get started.',
+        formHint:'Choose a transport and fill in its connection details. Apply to the list, or use Save at the bottom of the window.', stdio:'Local process · stdio', http:'HTTP server', name:'Server ID', description:'Description (optional)', timeout:'Timeout (seconds, optional)', command:'Command', cwd:'Working directory (optional)', args:'Arguments · one per entry', argument:'Argument', env:'Environment variables', url:'Server URL', headers:'Request headers', key:'Key', value:'Value', addRow:'Add entry', removeRow:'Remove entry', discard:'Back without applying', apply:'Apply to list',
+        trust:'Local commands run as your user. Only add trusted servers. Reference secrets with environment variables such as ${TOKEN} instead of pasting keys.', httpHint:'Use Streamable HTTP. Reference credentials in headers using environment variables, e.g. Bearer ${TOKEN}.', badName:'Use letters, digits, underscores or hyphens for the server ID. Reserved names are not allowed.', duplicate:'Duplicate ID or tool namespace (hyphens and underscores are equivalent).', badPair:'Check for missing, duplicate or invalid keys.', badUrl:'Enter a complete http:// or https:// URL.', badCommand:'Enter the command to start the local server.', badTimeout:'Timeout must be a positive number of seconds.', bookCount:'{count} of {total} enabled',
       },
 
       about: {
@@ -394,6 +375,9 @@
     },
 
     ai: {
+      modelChanged: 'Model switched to {name}', thinkingChanged: 'Thinking level switched to {level}',
+      leveloff: 'off', levellow: 'low', levelmedium: 'medium', levelhigh: 'high',
+      switchCost: 'Applies next turn. Cached context may be lost and more credits may be used.',
       placeholder: 'Describe the change you want, @ to reference lore, / for commands',
       send: 'Send',
       stop: 'Stop',

@@ -141,7 +141,6 @@ function renderShelf() {
     });
   });
 
-  $('#btn-import')?.addEventListener('click', () => toast('导入：v1.0 暂只支持 txt（后续版本）'), { once: true });
 }
 
 async function refreshLibrary() {
@@ -187,8 +186,7 @@ async function openBook(id) {
   // 让 AI 工具知道该读写哪本书
   window.MW_CURRENT_BOOK_ID = BOOK.id;
   window.MW_EDITOR_TOOLS.clockBook(BOOK.id);
-  window.MW_AI?.setBook(BOOK.id);
-  api.ai.setBook(BOOK.id).catch(() => {});
+  void window.MW_AI?.setBook(BOOK.id).catch(e => toast('恢复对话历史失败：' + e.message));
 
   $('#shelf').classList.remove('is-active');
   $('#studio').classList.add('is-active');
@@ -201,14 +199,14 @@ async function openBook(id) {
 }
 
 async function backToShelf() {
+  navMenu?.close();
   if (!(await flushSave())) return;
   setFocus(false);
   closeEntity();
   window.MW_CURRENT_BOOK_ID = null;
-  window.MW_AI?.setBook(null);
+  await window.MW_AI?.setBook(null);
   window.MW_EDITOR_TOOLS.clockBook(null);
   BOOK = null;
-  api?.ai?.setBook?.(null)?.catch?.(() => {});
   $('#studio').classList.remove('is-active');
   $('#shelf').classList.add('is-active');
   $('#tb-file').textContent = '书架';
@@ -232,6 +230,7 @@ function bindChrome() {
   $('#btn-toggle-nav')?.addEventListener('click', () => toggleNav());
   $('#pill-catalog')?.addEventListener('click', () => toggleNav());
   $('#btn-new')?.addEventListener('click', createBook);
+  $('#btn-import').onclick = () => window.MW_SETTINGS.open('data');
   $('#q')?.addEventListener('input', (e) => renderShelfQuery(e.target.value.trim()));
 }
 
@@ -249,14 +248,32 @@ function renderShelfQuery(q) {
 /* ============================================================
    左侧栏：章节 / 角色 / 设定
    ============================================================ */
+const NAV_LABEL = {chapters:'目录', roles:'角色', lore:'设定'};
+const NAV_ICON = {chapters:'chapter', roles:'role', lore:'lore'};
+const navIcon = key => window.MW_NAV_CONTEXT.icon(key);
+let navMenu;
 function syncNavTabs() {
-  $$('#nav-tabs .nav-tab').forEach((b) =>
-    b.classList.toggle('is-active', b.dataset.tab === S.navTab)
-  );
+  $$('#nav-tabs .nav-tab').forEach(b => {
+    const selected = b.dataset.tab === S.navTab;
+    b.classList.toggle('is-active', selected);
+    b.setAttribute('aria-pressed', String(selected));
+  });
+  const title = $('.nav-title');
+  if (title) title.textContent = NAV_LABEL[S.navTab] + '列表';
+  $('#nav').setAttribute('aria-label', NAV_LABEL[S.navTab] + '列表');
+  const add = $('#btn-add-chap');
+  if (add) add.title = '新建' + (S.navTab === 'chapters' ? '章节' : NAV_LABEL[S.navTab]);
+  $$('.nav-tools [data-mode]').forEach(b => { b.hidden = S.navTab !== 'chapters'; });
 }
 
 function bindNavTabs() {
+  const box = $('#nav');
+  box.tabIndex = 0; box.setAttribute('role','region'); box.setAttribute('aria-haspopup','menu');
+  navMenu = window.MW_NAV_CONTEXT.mount({root:box, describe:navContextFor, onError:e => toast('操作失败：' + e.message)});
   $$('#nav-tabs .nav-tab').forEach((btn) => {
+    const tab = btn.dataset.tab;
+    btn.innerHTML = navIcon(NAV_ICON[tab]) + '<span>' + NAV_LABEL[tab] + '</span>';
+    btn.setAttribute('aria-haspopup','menu');
     btn.addEventListener('click', () => {
       S.navTab = btn.dataset.tab;
       syncNavTabs();
@@ -269,7 +286,120 @@ function isEntity(kind, idx) {
   return !!(S.entity && S.entity.kind === kind && S.entity.idx === Number(idx));
 }
 
+// A menu captures the book and row object, not the editor selection. A reload
+// invalidates both; never apply an old dialog result to a replacement book.
+function navContextFor(row) {
+  const book = BOOK;
+  if (!book) return null;
+  const action = (icon, label, run, options) => ({icon, label, run, ...options});
+  const volOf = ch => ch.vol || '卷一';
+  const taken = name => book.chapters.some(ch => volOf(ch) === name) && '已有同名分卷。';
+  const tab = row.dataset.tab || S.navTab;
+  if (row.id === 'nav' || row.dataset.tab) {
+    const items = tab === 'chapters' ? [
+      action('addChapter','新建章节', () => addChapter()),
+      action('addVolume','新建分卷及首章…', async () => {
+        const name = await window.MW_NAV_CONTEXT.askName('新建分卷及首章', '', taken);
+        if (name && book === BOOK && !taken(name)) addChapter({vol:name});
+      }),
+    ] : [action('add','新建' + NAV_LABEL[tab], () => {
+      S.navTab = tab; syncNavTabs(); tab === 'roles' ? addRole() : addLore();
+    })];
+    return {icon:NAV_ICON[tab], type:'导航', title:NAV_LABEL[tab], items};
+  }
+  if (row.hasAttribute('data-volume')) {
+    const vol = row.dataset.volume;
+    return {icon:'volume', type:'分卷', title:vol, items:[
+      action('addChapter','在卷末新建章节', () => {
+        const i = book.chapters.findLastIndex(ch => volOf(ch) === vol);
+        if (i >= 0) addChapter({vol, at:i+1});
+      }),
+      action('edit','重命名分卷…', async () => {
+        const name = await window.MW_NAV_CONTEXT.askName('重命名分卷', vol, n => n !== vol && taken(n));
+        if (!name || name === vol || book !== BOOK || taken(name)) return;
+        for (const ch of book.chapters) if (volOf(ch) === vol) ch.vol = name;
+        if (!S.entity) $('#crumb-vol').textContent = volOf(currentChapter());
+        renderNav(); scheduleSave(0);
+      }),
+    ]};
+  }
+  const kind = row.dataset.kind || 'chapter';
+  const list = kind === 'chapter' ? book.chapters : entityList(kind);
+  const item = list[Number(row.dataset.idx ?? row.dataset.i)];
+  if (!item) return null;
+  const type = REF_KIND[kind], title = item.title || item.name || ('未命名' + type);
+  const items = kind === 'chapter' ? [
+    action('chapter','打开章节', () => { switchChapter(list.indexOf(item)); $('#doc').focus(); }),
+    action('edit','重命名章节…', async () => {
+      const old = item.title;
+      const name = await window.MW_NAV_CONTEXT.askName('重命名章节', old,
+        n => n !== old && list.some(ch => ch !== item && ch.title === n) && '已有同名章节，请使用不同名称。');
+      if (!name || name === old || book !== BOOK || !list.includes(item)) return;
+      // Role state records in this format link by title, not by chapter ID.
+      if (list.filter(c => c.title === old).length === 1) {
+        for (const role of book.roles || []) for (const s of role.states || []) if (s.ch === old) s.ch = name;
+      }
+      item.title = name;
+      if (item === currentChapter()) {
+        const heading = $('#doc h1'); if (heading) heading.textContent = name;
+        if (!S.entity) $('#crumb-chapter').textContent = name;
+      }
+      refreshAfterNavChange(); scheduleSave(0);
+    }),
+    action('addChapter','在此章后新建', () => addChapter({vol:volOf(item), at:list.indexOf(item)+1})),
+    action('history','查看版本历史', () => window.MW_EDITOR_TOOLS.history(book.id, item.id, item.title), {divider:true}),
+  ] : [
+    action('edit','编辑' + type, () => { openEntity(kind, list.indexOf(item)); $('#ent-name')?.focus(); }),
+    ...(kind === 'role' ? [action('state','查看角色近况', () => openEntity(kind, list.indexOf(item), 'state'))] : []),
+  ];
+  items.push(action('reference','引用到 AI 输入框', () => {
+    if (body.classList.contains('ai-off')) toggleAi();
+    addChip(bookRef(kind, item));
+  }, {reason:!item.id && '此条目没有可引用的 ID。'}));
+  items.push(action('remove','删除' + type + '…', () => deleteNavItem(book, kind, item),
+    {divider:true, danger:true, reason:kind === 'chapter' && list.length <= 1 && '至少需要保留一章。'}));
+  return {icon:kind, type, title, items};
+}
+
+function refreshAfterNavChange() {
+  if (!S.entity) return renderNav();
+  // Changing a different row must not discard an unsubmitted role-state note.
+  const draft = $('#state-input')?.value, linkedChapter = $('#state-ch')?.value;
+  const category = S.cat;
+  renderEntity();
+  if (draft != null && $('#state-input')) {
+    $('#state-input').value = draft;
+    const select = $('#state-ch');
+    if (Array.from(select.options).some(o => o.value === linkedChapter)) select.value = linkedChapter;
+    if (category) $$('#state-cats .cat-chip').forEach(b => b.classList.toggle('is-active', b.dataset.cat === category));
+  }
+}
+
+async function deleteNavItem(book, kind, item) {
+  const chapter = kind === 'chapter', type = REF_KIND[kind];
+  const list = chapter ? book.chapters : entityList(kind);
+  const valid = () => book === BOOK && list.includes(item) && (!chapter || list.length > 1);
+  if (!valid()) return;
+  const name = item.title || item.name || '未命名';
+  const ok = await api.confirm({title:'删除' + type, message:'确定删除' + type + '「' + name + '」？此操作不可撤销。'});
+  if (!ok || !valid()) return;
+  const activeChapter = currentChapter();
+  const activeEntity = S.entity && entityItem(S.entity.kind, S.entity.idx);
+  const index = list.indexOf(item);
+  list.splice(index, 1);
+  if (chapter) {
+    if (activeChapter === item) {
+      loadChapter(Math.min(index, list.length - 1));
+    } else S.chapter = list.indexOf(activeChapter);
+  } else if (activeEntity === item) {
+    closeEntity(); loadChapter(S.chapter);
+  } else if (S.entity?.kind === kind) S.entity.idx = list.indexOf(activeEntity);
+  refreshAfterNavChange();
+  scheduleSave(0); toast('已删除' + type);
+}
+
 function renderNav() {
+  navMenu?.close();
   const box = $('#nav');
   if (!box || !BOOK) return;
 
@@ -279,12 +409,11 @@ function renderNav() {
         '<button class="nav-row' + (isEntity('role', i) ? ' is-active' : '') +
           '" data-kind="role" data-idx="' + i + '" data-name="' + esc(r.name) +
           '" draggable="true" title="点击编辑，可拖到输入框">' +
-          '<span class="dot ' + (r.main ? 'final' : 'draft') + '"></span>' +
-          '<span>' + esc(r.name) + '</span>' +
+          '<span class="' + (r.main ? 'nav-main-role' : '') + '">' + navIcon('role') + '</span><span class="row-name">' + esc(r.name || '未命名角色') + '</span>' +
           '<span class="mt">' + esc(r.sub || '') + '</span>' +
         '</button>'
       ).join('') +
-      '<button class="nav-add" id="btn-add-role">＋ 新建角色</button>';
+      '<button class="nav-add" id="btn-add-role">' + navIcon('add') + '新建角色</button>';
     bindNavRows(box);
     $('#btn-add-role')?.addEventListener('click', addRole);
   } else if (S.navTab === 'lore') {
@@ -293,38 +422,37 @@ function renderNav() {
         '<button class="nav-row' + (isEntity('lore', i) ? ' is-active' : '') +
           '" data-kind="lore" data-idx="' + i + '" data-name="' + esc(l.name) +
           '" draggable="true" title="点击编辑，可拖到输入框">' +
-          '<span>' + esc(l.name) + '</span>' +
+          navIcon('lore') + '<span class="row-name">' + esc(l.name || '未命名设定') + '</span>' +
           '<span class="mt">' + esc(l.cat || '') + '</span>' +
         '</button>'
       ).join('') +
-      '<button class="nav-add" id="btn-add-lore">＋ 新建设定</button>';
+      '<button class="nav-add" id="btn-add-lore">' + navIcon('add') + '新建设定</button>';
     bindNavRows(box);
     $('#btn-add-lore')?.addEventListener('click', addLore);
   } else {
     const chapters = BOOK.chapters || [];
     if (S.navMode === 'outline') {
       box.innerHTML = chapters.map((c, i) =>
-        '<button class="chap' + (i === S.chapter ? ' is-active' : '') + '" data-i="' + i +
-          '" draggable="true" style="display:block">' +
-          '<span class="nm" style="font-family:var(--serif);font-size:12.5px;color:var(--ink)">' + esc(c.title) + '</span>' +
-          '<span style="display:block;margin-top:3px;font-size:11px;color:var(--ink-4);white-space:normal;line-height:1.6">' +
-            esc(outlineOf(c)) + '</span>' +
+        '<button class="chap outline' + (i === S.chapter && !S.entity ? ' is-active' : '') + '" data-i="' + i + '" draggable="true">' +
+          navIcon('chapter') + '<span class="nm">' + esc(c.title) + '</span>' +
+          '<span class="nav-excerpt">' + esc(outlineOf(c)) + '</span>' +
         '</button>'
       ).join('');
     } else {
       let html = '';
       let lastVol = null;
       chapters.forEach((c, i) => {
-        if (c.vol !== lastVol) {
-          lastVol = c.vol;
-          const n = chapters.filter((x) => x.vol === c.vol).length;
-          html += '<div class="vol"><span class="caret">▾</span><span>' + esc(c.vol) + '</span>' +
-            '<span class="line"></span><span class="n">' + n + ' 章</span></div>';
+        const vol = c.vol || '卷一';
+        if (vol !== lastVol) {
+          lastVol = vol;
+          const n = chapters.filter(x => (x.vol || '卷一') === vol).length;
+          html += '<button class="vol" type="button" data-volume="' + esc(vol) + '" title="分卷操作" aria-haspopup="menu">' +
+            navIcon('volume') + '<span class="row-name">' + esc(vol) + '</span><span class="line"></span><span class="n">' + n + ' 章</span></button>';
         }
         html +=
-          '<button class="chap' + (i === S.chapter ? ' is-active' : '') + '" data-i="' + i +
-            '" draggable="true" title="可拖到输入框引用">' +
-            '<span class="dot ' + (c.state || 'draft') + '"></span>' +
+          '<button class="chap' + (i === S.chapter && !S.entity ? ' is-active' : '') + '" data-i="' + i +
+            '" draggable="true" title="' + esc(STATE_NAME[c.state] || '草稿') + ' · 可拖到输入框引用">' +
+            '<span class="nav-ch-icon state-' + esc(c.state || 'draft') + '">' + navIcon('chapter') + '</span>' +
             '<span class="nm">' + esc(c.title) + '</span>' +
             '<span class="wc">' + (c.words ? c.words.toLocaleString() : '—') + '</span>' +
           '</button>';
@@ -334,6 +462,10 @@ function renderNav() {
     $$('.chap', box).forEach((btn) =>
       btn.addEventListener('click', () => switchChapter(Number(btn.dataset.i)))
     );
+  }
+  for (const row of $$('.chap, .nav-row', box)) {
+    row.setAttribute('aria-haspopup','menu');
+    if (row.classList.contains('is-active')) row.setAttribute('aria-current','true');
   }
   updateNavStats();
 }
@@ -376,7 +508,12 @@ function captureChapter() {
   const h1 = doc.querySelector('h1');
   if (h1) {
     const title = h1.textContent.trim();
-    if (title) ch.title = title;
+    if (title && title !== ch.title) {
+      ch.title = title;
+      const label = $('#nav .chap[data-i="' + S.chapter + '"] .nm');
+      if (label) label.textContent = title;
+      if (!S.entity) $('#crumb-chapter').textContent = title;
+    }
   }
   const clone = doc.cloneNode(true);
   clone.querySelector('h1')?.remove();
@@ -415,7 +552,7 @@ function loadChapter(i) {
   speed.events = [];
   renderNav();
   updateCounts();
-  syncSaved('已保存');
+  if (!dirty && !pendingSave) syncSaved('已保存');
 }
 
 function updateCounts() {
@@ -482,43 +619,69 @@ function bindEditor() {
 }
 
 /* 章节新增 / 重命名 */
-function addChapter() {
+function addChapter({vol, at} = {}) {
   if (!BOOK) return;
-  captureChapter();
+  if (!S.entity) captureChapter();
+  closeEntity();
   const chapters = BOOK.chapters;
-  const last = chapters[chapters.length - 1];
-  chapters.push({
-    id: 'c' + Date.now(),
-    vol: last?.vol || '卷一',
-    title: '新章节 ' + (chapters.length + 1),
-    state: 'draft',
-    content: '',
-    words: 0,
+  at ??= chapters.length;
+  chapters.splice(at, 0, {
+    id: 'c' + crypto.randomUUID(), vol: vol || chapters.at(-1)?.vol || '卷一',
+    title: '新章节 ' + (chapters.length + 1), state: 'draft', content: '', words: 0,
   });
-  loadChapter(chapters.length - 1);
-  scheduleSave(0);
-  toast('已新建章节');
+  S.navTab = 'chapters'; syncNavTabs();
+  loadChapter(at);
+  scheduleSave(0); toast('已新建章节');
 }
 
 /* ============================================================
    布局开关：左侧栏收缩 / AI 面板 / 专注
    ============================================================ */
 let aiWidth = 384;
+/* 中心编辑区最小可读宽度；AI 面板最大宽度 = 视口 - 左导航 - 该宽度 */
+const CENTER_MIN = 560;
+const AI_MIN = 300;
+
+function navWidth() {
+  if (body.classList.contains('nav-off')) return 0;
+  const nav = document.querySelector('.col-nav');
+  /* 读实际渲染宽度，CSS 的 --nav-w 含边框，硬编码会差几像素 */
+  return nav ? Math.round(nav.getBoundingClientRect().width) : 264;
+}
+
+function maxAiWidth() {
+  const grid = document.querySelector('.studio-grid');
+  if (!grid) return AI_MIN;
+  /* 用 offsetWidth 而非 clientWidth：clientWidth 会被已存在的横向裁切影响 */
+  const view = grid.offsetWidth || window.innerWidth || 0;
+  return Math.max(AI_MIN, view - navWidth() - CENTER_MIN);
+}
+
+/* 展开左导航等场景：只收窄 AI 面板，绝不压缩中间编辑器 */
+function clampAiWidth() {
+  const next = Math.min(Math.max(AI_MIN, aiWidth), maxAiWidth());
+  const changed = next !== aiWidth;
+  aiWidth = next;
+  return changed;
+}
 
 function applyAiWidth() {
   const grid = document.querySelector('.studio-grid');
   if (!grid) return;
+  clampAiWidth();
   grid.style.setProperty('--ai-w', body.classList.contains('ai-off') ? '0px' : aiWidth + 'px');
 }
 
 function toggleNav(force) {
+  navMenu?.close();
   const collapsed =
     typeof force === 'boolean' ? force : !body.classList.contains('nav-off');
   body.classList.toggle('nav-off', collapsed);
   $('#btn-toggle-nav')?.classList.toggle('is-off', collapsed);
   $('#pill-catalog')?.classList.toggle('is-off', collapsed);
+  /* 展开导航占掉的宽度从 AI 面板里让出来 */
+  applyAiWidth();
 }
-
 function toggleAi() {
   body.classList.toggle('ai-off');
   applyAiWidth();
@@ -606,7 +769,9 @@ function bindStudioChrome() {
     if (e.target.closest('#chap-bubble') || e.target.closest('#pill-chap-picker')) return;
     closeChapBubble();
   });
-  $('#btn-add-chap')?.addEventListener('click', addChapter);
+  $('#btn-add-chap')?.addEventListener('click', () => {
+    if (S.navTab === 'roles') addRole(); else if (S.navTab === 'lore') addLore(); else addChapter();
+  });
   $('#btn-focus')?.addEventListener('click', () =>
     setFocus(!body.classList.contains('focus-mode'))
   );
@@ -644,7 +809,7 @@ function bindStudioChrome() {
     });
     handle.addEventListener('pointermove', (e) => {
       if (!dragging) return;
-      aiWidth = Math.min(620, Math.max(300, Math.round(startW - (e.clientX - startX))));
+      aiWidth = Math.min(maxAiWidth(), Math.max(AI_MIN, Math.round(startW - (e.clientX - startX))));
       applyAiWidth();
     });
     const stop = () => {
@@ -672,11 +837,11 @@ function firstChar(name) {
   return s ? s.slice(0, 1) : '·';
 }
 
-function openEntity(kind, idx) {
+function openEntity(kind, idx, tab = 'info') {
   if (!entityItem(kind, idx)) return;
   captureChapter();
   S.entity = { kind, idx };
-  S.entityTab = 'info';
+  S.entityTab = tab;
   S.addOpen = false;
   S.cat = null;
   body.classList.add('entity-mode');
@@ -865,7 +1030,11 @@ function bindEntity() {
   $$('input, textarea, select', root).forEach((el) => {
     el.addEventListener('input', () => {
       const id = el.id;
-      if (id === 'ent-name') item.name = el.value;
+      if (id === 'ent-name') {
+        item.name = el.value;
+        $('#crumb-chapter').textContent = item.name || '未命名';
+        renderNav();
+      }
       else if (id === 'ent-intro') item.intro = el.value;
       else if (id === 'ent-persona') item.personality = el.value;
       else if (id === 'ent-desc') item.desc = el.value;
@@ -934,17 +1103,8 @@ function bindEntity() {
     toast('已引用到输入框');
   });
 
-  $('#ent-del', root)?.addEventListener('click', async () => {
-    const ok = await api.confirm('删除确认', '删除「' + item.name + '」？此操作不可撤销。');
-    if (!ok) return;
-    const list = entityList(S.entity.kind);
-    const i = list.indexOf(item);
-    if (i >= 0) list.splice(i, 1);
-    closeEntity();
-    scheduleSave(0);
-    renderNav();
-    toast('已删除');
-  });
+  const kind = S.entity.kind, book = BOOK;
+  $('#ent-del', root)?.addEventListener('click', () => deleteNavItem(book, kind, item).catch(e => toast('删除失败：' + e.message)));
 
   const title = $('#ent-name', root);
   if (title) {
@@ -977,7 +1137,7 @@ function addRole() {
   if (!BOOK) return;
   BOOK.roles = BOOK.roles || [];
   BOOK.roles.push({
-    id: 'r' + Date.now(),
+    id: 'r' + crypto.randomUUID(),
     name: '新角色',
     sub: '配角',
     intro: '',
@@ -986,24 +1146,19 @@ function addRole() {
     main: false,
   });
   scheduleSave(0);
-  renderNav();
+  // Rendering the entity also refreshes the navigation rows.
   openEntity('role', BOOK.roles.length - 1);
-  setTimeout(() => {
-    const el = $('#ent-name');
-    if (el) {
-      el.focus();
-      el.select();
-    }
-  }, 30);
+  $('#ent-name')?.select();
 }
 
 function addLore() {
   if (!BOOK) return;
   BOOK.lore = BOOK.lore || [];
-  BOOK.lore.push({ id: 'l' + Date.now(), name: '新设定', cat: LORE_CATS[0], desc: '' });
+  BOOK.lore.push({ id: 'l' + crypto.randomUUID(), name: '新设定', cat: LORE_CATS[0], desc: '' });
   scheduleSave(0);
-  renderNav();
+
   openEntity('lore', BOOK.lore.length - 1);
+  $('#ent-name')?.select();
 }
 
 /* ============================================================
@@ -1129,13 +1284,13 @@ async function boot() {
   bindNavTabs();
   bindEditor();
   $('#btn-chapter-history').onclick=()=>{if (!S.entity && currentChapter()) window.MW_EDITOR_TOOLS.history(BOOK.id,currentChapter().id,currentChapter().title);};
-  $('#btn-project-settings').onclick=()=>window.MW_EDITOR_TOOLS.project(BOOK?.id);
   bindStudioChrome();
   bindAiPanel();
   bindDragToComposer();
   bindKeys();
   buildSpeedBars();
   applyAiWidth();
+  window.addEventListener('resize', applyAiWidth);
   syncPanelBtns();
 
   try {
@@ -1158,6 +1313,7 @@ async function bootShell() {
   // 让其它模块能 toast、能拿到当前书与上下文
   window.MW_TOAST = (msg) => toast(msg);
   window.MW_CURRENT_BOOK_ID = null;
+  window.MW_BOOK_SETTINGS_CONTEXT = () => BOOK ? { id: BOOK.id, title: BOOK.title } : null;
   window.MW_FLUSH_BOOK = flushSave;
   window.MW_PREPARE_WRITE = async id => { if (id && id !== BOOK?.id) return true; while (dirty || pendingSave) { if (!(await flushSave())) return false; } return true; };
   window.MW_REFRESH_LIBRARY = async () => {
