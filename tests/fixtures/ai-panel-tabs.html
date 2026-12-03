@@ -1,0 +1,112 @@
+<!doctype html><meta charset="utf-8">
+<link rel="stylesheet" href="../../src/renderer/styles.css">
+<link rel="stylesheet" href="../../src/renderer/ai-panel.css">
+<script src="../../node_modules/marked/lib/marked.umd.js"></script><script src="../../src/renderer/chat-markdown.js"></script>
+<aside id="panel-ai" style="width:225px"><div class="ai-head">AI</div><div id="ai-tabs" class="ai-tabs"></div><div id="ai-messages" class="ai-messages"></div><div class="composer"><button id="btn-send" type="button">发送</button></div></aside>
+<output id="result">PENDING</output>
+<script>
+const records = new Map(), calls = { restore: 0, abort: 0, forget: 0, dispose: 0, closeBook: [] };
+let dispatch, gate, createGate;
+let draft = {text:'', refs:[], segments:[]};
+window.MW_COMPOSER = {read:() => draft};
+window.MW_TOAST = message => { throw Error(message); };
+window.miaowa = {confirm:async () => false, ai:{
+  onEvent(fn){dispatch=fn},
+  async createSession({bookId}){
+    const id = 's' + (records.size + 1), record = {id, bookId, title:'新会话', running:false, turns:[], eventSeq:0};
+    records.set(id, record); await createGate; return {ok:true,session:structuredClone(record)};
+  },
+  async list(bookId){return {ok:true,sessions:[...records.values()].filter(r => r.bookId === bookId).map(r => ({...r, messageCount:r.turns.length, updatedAt:0}))}},
+  async restore(id, bookId){calls.restore++; const record=records.get(id); if (record?.bookId !== bookId) throw Error('wrong book'); const session=structuredClone(record); await gate; return {ok:true,session}},
+  async forget(){calls.forget++;return {ok:true}}, async deleteSession(){calls.dispose++},
+  async closeBook(bookId){calls.closeBook.push(bookId)}, async abort(){calls.abort++;return {ok:true}},
+}};
+</script>
+<script src="../../src/renderer/ai-panel.js"></script>
+<script>
+(async () => {
+  const check = (ok, msg) => { if (!ok) throw Error(msg); };
+  const q = s => document.querySelector(s), all = s => [...document.querySelectorAll(s)];
+  const tabs = () => all('.ai-tab'), selected = () => q('.ai-tab.is-active')?.dataset.session;
+  const activePane = () => q('.ai-pane.is-active')?.dataset.session;
+  const sendButton = q('#btn-send'), close = id => q(`.ai-tab[data-session=${id}] .ai-tab-x`);
+  const event = (id, type, fields) => dispatch({sessionId:id, type, ...fields});
+  const tick = async () => { for (let i=0;i<16;i++) await Promise.resolve(); };
+  const deferred = () => { let resolve; const promise=new Promise(r=>resolve=r); return {promise,resolve}; };
+  const historyButtons = () => all('.ai-history-dialog[open] .ai-history-open');
+  MW_AI.mount(); await MW_AI.setBook('book-a');
+  const right = ['#ai-history-open','#ai-tab-add'].map(q);
+  check(!tabs().length && right.every(b=>b.offsetWidth>0), 'zero-tab actions missing');
+  await MW_AI.newSession();
+  check(close('s1') instanceof HTMLButtonElement && close('s1').tabIndex===0 && close('s1').getAttribute('aria-label').includes('新会话'), 'close is not independently keyboard focusable');
+  check(!close('s1').parentElement.closest('button') && all('.ai-tab button').length===2, 'tab buttons are nested');
+  close('s1').focus(); check(document.activeElement===close('s1'), 'cannot focus close');
+  if (new URLSearchParams(location.search).has('keyboard')) {
+    document.documentElement.dataset.keyboardReady = 'true';
+    await new Promise(resolve => {
+      const observer=new MutationObserver(()=>{if (!tabs().length) { observer.disconnect(); resolve(); }});
+      observer.observe(q('.ai-tab-strip'),{childList:true});
+    });
+  } else close('s1').click();
+  check(!selected() && !activePane() && sendButton.disabled && sendButton.dataset.mode==='send' && document.activeElement===right[1], 'closing last empty tab did not reset pane, send, or focus');
+  await MW_AI.openHistory();
+  check(historyButtons().length===1 && historyButtons()[0].textContent.includes('0 条消息'), 'closed empty tab absent from history');
+  historyButtons()[0].click(); await tick();
+  check(selected()==='s1' && q('.ai-pane.is-active .ai-empty'), 'empty tab did not reopen from history');
+  const longTitle = '用来验证窄栏横向滚动、按钮不跟着移动的长对话标题'.repeat(3);
+  for (let i=1;i<=6;i++) {
+    if (i>1) await MW_AI.newSession();
+    const text = longTitle + i;
+    records.get('s'+i).title = text.slice(0,60);
+    event('s'+i, 'user', {text});
+  }
+  const strip=q('.ai-tab-strip'), bar=q('#ai-tabs');
+  check(tabs().length===6 && strip.scrollWidth>strip.clientWidth && bar.scrollWidth===bar.clientWidth, 'six long tabs did not overflow only the strip');
+  check(right.every(b=>b.getBoundingClientRect().right<=bar.getBoundingClientRect().right), 'actions clipped');
+  const corners=right.map(b=>b.getBoundingClientRect().x);
+  strip.scrollLeft=0; strip.scrollLeft=strip.scrollWidth;
+  check(strip.scrollLeft>0 && right.every((b,i)=>b.getBoundingClientRect().x===corners[i]), 'right actions moved when the strip scrolled');
+  check(tabs().every(t=>t.querySelector('button.ai-tab-x').offsetWidth===20), 'long titles squeezed the close buttons');
+  q('.ai-tab[data-session=s3] .ai-tab-select').click();
+  event('s3','run:start',{eventSeq:1}); event('s3','assistant:delta',{eventSeq:2,text:'前半'});
+  const running = records.get('s3');
+  Object.assign(running,{running:true,waiting:false,eventSeq:2,turns:[{userText:longTitle,reply:'前半',tools:[],status:''}]});
+  close('s1').click();
+  check(selected()==='s3' && activePane()==='s3' && sendButton.dataset.mode==='stop', 'closing a background tab changed selection or stop');
+  close('s3').click();
+  check(selected()==='s4' && activePane()==='s4' && sendButton.dataset.mode==='send', 'closing active middle tab did not select the next tab');
+  q('.ai-tab[data-session=s6] .ai-tab-select').click(); close('s6').click();
+  check(selected()==='s5' && activePane()==='s5', 'closing active tail did not select the previous tab');
+  check(!calls.abort && !calls.forget && !calls.dispose && !calls.closeBook.length, 'closing a tab mutated a session');
+  await MW_AI.openHistory();
+  const restoreButton=historyButtons()[2], delayed=deferred(), restoreCount=calls.restore;
+  check(restoreButton.textContent.includes('生成中'), 'history does not show running state');
+  gate=delayed.promise; restoreButton.click(); restoreButton.click(); await tick();
+  check(calls.restore===restoreCount+1,'concurrent restore clicked twice');
+  event('s3','assistant:delta',{eventSeq:2,text:'前半'});
+  event('s3','assistant:delta',{eventSeq:3,text:'后半'});
+  event('s3','assistant:end',{eventSeq:4});
+  delayed.resolve(); gate=null; await tick();
+  check(selected()==='s3' && activePane()==='s3' && !sendButton.disabled && sendButton.dataset.mode==='stop', 'reopened running tab did not restore stop');
+  check(q('#thread-s3 .ai-text').textContent==='前半后半', 'snapshot and buffered events duplicated or lost reply text');
+  await MW_AI.restoreSession(running);
+  check(calls.restore===restoreCount+1 && tabs().filter(t=>t.dataset.session==='s3').length===1, 'open session was duplicated');
+  await MW_AI.send(); check(calls.abort===1, 'reopened tab cannot stop the existing run');
+  event('s3','assistant:delta',{eventSeq:5,text:'结束'}); event('s3','idle',{eventSeq:6});
+  check(all('#thread-s3 .ai-text').map(el=>el.textContent).join('')==='前半后半结束' && sendButton.disabled && sendButton.dataset.mode==='send', 'continuation or idle did not update restored pane');
+  draft={text:'未发送草稿', refs:[], segments:[{text:'未发送草稿'}]};
+  for (const tab of tabs()) close(tab.dataset.session).click();
+  check(!tabs().length && !activePane() && !sendButton.disabled && sendButton.dataset.mode==='send', 'zero tabs with a draft cannot start a new chat');
+  const oldRestore=deferred(); gate=oldRestore.promise;
+  const stale=MW_AI.restoreSession(running); await tick();
+  await MW_AI.setBook('book-b'); await MW_AI.setBook('book-a');
+  oldRestore.resolve(); gate=null;
+  check(await stale===null && !tabs().length, 'A → B → A attached a stale restore');
+  const oldCreate=deferred(); createGate=oldCreate.promise;
+  const creating=MW_AI.newSession(); await tick(); await MW_AI.setBook('book-b');
+  oldCreate.resolve(); createGate=null; await creating;
+  check(!tabs().length && calls.closeBook.join(',')==='book-a,book-b,book-a', 'late create leaked into new book');
+  await MW_AI.openHistory(); check(!historyButtons().length, 'book B history contains records from book A');
+  q('#result').textContent='PASS';
+})().catch(err => document.querySelector('#result').textContent='FAIL: ' + err.message);
+</script>

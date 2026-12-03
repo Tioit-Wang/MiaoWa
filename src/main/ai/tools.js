@@ -26,7 +26,6 @@ import { defineTool } from '@earendil-works/pi-coding-agent';
 export const LIBRARY = 'library';
 
 const BOOK_STATUS = ['构思中', '连载中', '已完成'];
-const CHAPTER_STATES = ['draft', 'revise', 'final'];
 const ROLE_STATE_CATS = ['年龄', '位置', '装备', '秘密', '关系'];
 
 const str = (description, extra = {}) => ({ type: 'string', description, ...extra });
@@ -235,7 +234,9 @@ export function createNovelTools({ bridge, bookId = null, onMutate, confirmDelet
         }
         let meta;
         try {
-          meta = await bridge.invoke('write_book', { book, expectedRev: rev });
+          meta = await bridge.invoke('write_book', {
+            book, expectedRev: rev, source: 'agent', ...(out.chapterId ? { chapterId: out.chapterId } : {}),
+          });
         } catch (err) {
           if (isConflict(err)) {
             if (attempt < MUTATE_RETRIES) continue;
@@ -337,7 +338,7 @@ export function createNovelTools({ bridge, bookId = null, onMutate, confirmDelet
           args.status = params.status;
         }
         await prepareWrite(bookId);
-        const book = await bridge.invoke('create_book', args);
+        const book = await bridge.invoke('create_book', { ...args, source: 'agent' });
         const change = { kind: 'library', action: 'create', target: { id: book.id, title: book.title } };
         if (onMutate) onMutate(book, change);
         return {
@@ -478,11 +479,13 @@ export function createNovelTools({ bridge, bookId = null, onMutate, confirmDelet
         const { result } = await mutate(bookId, (book) => {
           const c = resolveChapter(book, params.chapter);
           if (!c) throw new Error(`找不到章节：${params.chapter}`);
+          if (c.state === 'published') throw new Error('发布章节不可覆盖，请让作者先切换为草稿或定稿。');
           c.content = markdownToParagraphs(params.content);
           c.words = plain(c.content).length;
           book.updatedAt = new Date().toISOString();
           return {
             result: { title: c.title, words: c.words },
+            chapterId: c.id,
             change: { kind: 'chapter', action: 'update', target: { id: c.id, title: c.title } },
           };
         });
@@ -501,11 +504,13 @@ export function createNovelTools({ bridge, bookId = null, onMutate, confirmDelet
         const { result } = await mutate(bookId, (book) => {
           const c = resolveChapter(book, params.chapter);
           if (!c) throw new Error(`找不到章节：${params.chapter}`);
+          if (c.state === 'published') throw new Error('发布章节不可追加，请让作者先切换为草稿或定稿。');
           c.content = (c.content || '') + markdownToParagraphs(params.content);
           c.words = plain(c.content).length;
           book.updatedAt = new Date().toISOString();
           return {
             result: { title: c.title, words: c.words },
+            chapterId: c.id,
             change: { kind: 'chapter', action: 'update', target: { id: c.id, title: c.title } },
           };
         });
@@ -550,26 +555,25 @@ export function createNovelTools({ bridge, bookId = null, onMutate, confirmDelet
     defineTool({
       name: 'chapter_update',
       label: '修改章节属性',
-      description: '修改章节的标题、卷或状态（draft / revise / final），不改正文。',
-      promptSnippet: 'chapter_update — 改章节标题/卷/状态',
+      description: '修改章节的标题或卷，不改正文或状态。发布章节不可编辑。',
+      promptSnippet: 'chapter_update — 改章节标题/卷',
       parameters: obj(
         {
           chapter: str('章节 id'),
           title: str('新标题，可选'),
           vol: str('新卷名，可选'),
-          state: str('新状态：draft | revise | final，可选'),
         },
         ['chapter']
       ),
       execute: async (_id, params) => {
-        if (params.state && !CHAPTER_STATES.includes(params.state)) throw new Error(`状态必须是 ${CHAPTER_STATES.join(' / ')} 之一`);
+        if (Object.hasOwn(params, 'state')) throw new Error('章节状态只能由作者切换。');
         const bookId = requireBook();
         const { result } = await mutate(bookId, (book) => {
           const c = resolveChapter(book, params.chapter);
           if (!c) throw new Error(`找不到章节：${params.chapter}`);
+          if (c.state === 'published') throw new Error('发布章节不可编辑，请让作者先切换为草稿或定稿。');
           if (params.title) c.title = params.title;
           if (params.vol) c.vol = params.vol;
-          if (params.state) c.state = params.state;
           book.updatedAt = new Date().toISOString();
           return {
             result: { id: c.id, title: c.title, vol: c.vol, state: c.state },

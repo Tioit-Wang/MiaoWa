@@ -1,0 +1,173 @@
+.book-dialog.chapter-history {
+  width: min(1000px, calc(100vw - 32px));
+  height: min(720px, calc(100dvh - 32px));
+  max-height: none;
+  overflow: hidden;
+}
+
+.chapter-history[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+
+.chapter-history .book-dialog-head {gap: 16px}
+.chapter-history .book-dialog-head h2 {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chapter-history .book-dialog-content {
+  display: grid;
+  grid-template-columns: minmax(200px, 28%) minmax(0, 1fr);
+  max-height: none;
+  padding: 0;
+  overflow: hidden;
+}
+
+.chapter-history-versions, .chapter-history-diff {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+}
+
+.chapter-history-versions {
+  grid-template-rows: auto auto minmax(0, 1fr);
+  border-inline-end: 1px solid var(--line);
+  background: var(--bg-soft);
+}
+.chapter-history-list-scroll, .chapter-history .chapter-version-preview {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.chapter-history-pane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px;
+  min-height: 46px;
+}
+
+.chapter-history h3, .chapter-history h4 {margin: 0; font-size: 13px; font-weight: 650}
+.chapter-history-pane-head button {flex: none}
+.chapter-history button[hidden] {display: none}
+.chapter-history-versions > header, .chapter-history-diff-head {border-bottom: 1px solid var(--line)}
+.chapter-history-diff-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  padding: 0 14px 8px;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.chapter-history-legend {display: flex; gap: 6px}
+.chapter-history :is(.chapter-version-preview, .chapter-history-legend) :is(ins, del) {
+  color: var(--add-ink);
+  background: var(--add-bg);
+  padding: 0 .15em;
+  border-radius: 3px;
+  text-decoration-line: underline;
+  text-underline-offset: .18em;
+  box-decoration-break: clone;
+}
+.chapter-history :is(.chapter-version-preview, .chapter-history-legend) del {
+  color: var(--del-ink);
+  background: var(--del-bg);
+  text-decoration-line: line-through;
+}
+
+.chapter-history .chapter-version-list {list-style: none; margin: 0; padding: 0}
+.chapter-history .chapter-version {
+  display: grid;
+  gap: 3px;
+  width: 100%;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--line);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.chapter-history .chapter-version:not(:disabled):hover {background: var(--bg-sunken)}
+.chapter-history .chapter-version[aria-pressed=true] {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-inline-start: 3px solid var(--accent);
+  padding-inline-start: 11px;
+}
+.chapter-history .chapter-version[aria-pressed=true]:hover {background: var(--accent-soft)}
+.chapter-history .chapter-version:disabled {cursor: default}
+.chapter-history :is(button, .chapter-version-preview):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.chapter-history-version-label, .chapter-history-version-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px 8px;
+}
+.chapter-history-version-title {color: var(--ink)}
+.chapter-history-version-meta, .chapter-history-source {font-size: 11px; color: var(--ink-2)}
+.chapter-history-source {
+  border-radius: 4px;
+  padding: 1px 6px;
+  background: var(--bg-sunken);
+}
+
+.chapter-history .chapter-version-preview {
+  padding: 14px 18px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.chapter-history-prose, .chapter-history-metadata dd {white-space: pre-wrap}
+.chapter-history-prose + h4 {margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line)}
+.chapter-history-metadata {display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; margin: 8px 0 0}
+.chapter-history-metadata dt {color: var(--ink-2)}
+.chapter-history-metadata dd {margin: 0}
+.chapter-history-message {margin: 0 0 8px; color: var(--ink-2); overflow-wrap: anywhere}
+.chapter-history-list-status:not(:empty) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  max-height: 64px;
+  overflow: auto;
+}
+.chapter-history-list-status p {margin: 0}
+.chapter-history-list-status button {flex: none}
+.chapter-history .book-dialog-status {
+  margin: 0;
+  padding: 8px 14px;
+  border-top: 1px solid var(--line);
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+  max-height: 25dvh;
+  overflow: auto;
+}
+.chapter-history .book-dialog-status[data-tone=error] {color: var(--del-ink)}
+
+@media (max-width: 680px) {
+  .book-dialog.chapter-history {
+    width: calc(100vw - 16px);
+    height: calc(100dvh - 16px);
+  }
+  .chapter-history .book-dialog-head {padding: 8px 12px}
+  .chapter-history .book-dialog-content {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: clamp(98px, 32dvh, 180px) minmax(0, 1fr);
+  }
+  .chapter-history-versions {border-inline-end: 0; border-bottom: 1px solid var(--line)}
+  .chapter-history-pane-head {padding-block: 4px; min-height: 38px}
+  .chapter-history .chapter-version-preview {padding: 8px 14px}
+}

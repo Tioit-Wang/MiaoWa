@@ -1,4 +1,4 @@
-<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="../../src/renderer/styles.css"><link rel="stylesheet" href="../../src/renderer/settings.css">
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="../../src/renderer/styles.css"><link rel="stylesheet" href="../../src/renderer/settings.css"><link rel="stylesheet" href="../../src/renderer/chapter-history.css">
 <div id="shelf"></div><div class="doc"></div><div class="composer-shell"></div><output id="result">PENDING</output>
 <script>
 const q = s => document.querySelector(s), click = s => q(s).click();
@@ -29,7 +29,13 @@ window.miaowa = {
   check(enabled.join()==='a' && count===writes.length,'book save wrote unrelated preferences');
   await MW_SETTINGS.open('language');click('[data-value=en]');click('[data-sec=data]');click('[data-with-settings]');click('[data-zip=export]');await until(()=>!q('.st-dialog').inert);check(q('[data-zip-status]').textContent.includes('Canceled'),'cancel');
   click('[data-zip=import]');await until(()=>!q('.st-dialog').inert);check(imports===0,'import discarded a draft without confirmation');approve=true;click('[data-zip=import]');await until(()=>!q('.st-dialog'));check(refreshes===1 && document.documentElement.dataset.theme==='sepia' && stored.locale==='zh-CN','imported config or refresh');
-  await MW_EDITOR_TOOLS.history('sample','c1','测试');await until(()=>q('.chapter-version-preview ins'));click('[data-version="3"]');await until(()=>q('.book-dialog-status').textContent.startsWith('v1 → v3'));check(q('.chapter-version-preview del').textContent==='1' && q('.chapter-version-preview ins').textContent==='3','page boundary comparison');click('[data-version="1"]');await until(()=>q('.book-dialog-status').textContent.includes('初始版本'));check(!q('.chapter-version-preview del'),'initial version deletion');
+  const comparison=()=>q('.chapter-history-diff-head h3')?.textContent;
+  const added=()=>q('.chapter-version-preview ins'), removed=()=>q('.chapter-version-preview del');
+  await MW_EDITOR_TOOLS.history('sample','c1','测试');await until(added);
+  click('.chapter-history [data-version="3"]');await until(()=>comparison()==='v1 → v3');
+  check(removed()?.textContent==='1' && added()?.textContent==='3','page boundary comparison');
+  click('.chapter-history [data-version="1"]');await until(()=>comparison()==='v1 · 初始版本');
+  check(added()?.textContent.includes('版本 1') && !removed(),'initial version must be entirely added');
   q('#result').textContent='PASS';
 })().catch(e=>{q('#result').textContent=e.message;});
 </script>

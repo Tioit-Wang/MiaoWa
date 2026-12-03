@@ -14,12 +14,12 @@ import {SettingsStore} from '../src/main/settings.js';
 
 const appVersion='0.1.10';
 const json = x=>Buffer.from(JSON.stringify(x));
-const chapter = {id:'c1',title:'第一章',content:'<p>书稿&nbsp;<em>原文</em></p>',words:4};
+const chapter = {id:'c1',title:'第一章',state:'revise',content:'<p>书稿&nbsp;<em>原文</em></p>',words:4};
 const book = {id:'b1',title:'长夜渡',rev:3,chapters:[chapter],roles:[{id:'r1',name:'沈砚',states:[{cat:'位置',text:'井边'}]}],lore:[{id:'l1',name:'井',aliases:['井下']}]};
 const files = {
   'books/b1.json':book, 'snapshots/b1/1711111111111.json':{book,at:'2025-01-01',label:'手动'},
   'book-versions/b1/c1/00000001.json':{chapter,version:1,savedAt:'2025-01-01'},
-  'book-versions/b1/deleted-chapter/00000002.json':{chapter:{...chapter,id:'deleted-chapter'},version:2,savedAt:'2025-01-01'},
+  'book-versions/b1/deleted-chapter/00000002.json':{chapter:{...chapter,id:'deleted-chapter',state:'published'},version:2,savedAt:'2025-01-01'},
   'trash/gone-12345.json':{...book,id:'gone'}, 'skills/.enabled.json':{b1:['create-skill'],gone:[]},
 };
 function put(root,name,bytes) {
@@ -158,7 +158,7 @@ test('Rust clean check rejects damaged books, trash, history and project associa
   assert.equal(call('backup_check_clean').ok,true);
 });
 
-test('真实核心生成的快照、回收站与历史导入后可继续读写，不补造版本',async t=>{
+test('真实核心的发布状态、目标、历史来源、快照和回收站可无损往返 ZIP',async t=>{
   const {src,dest}=fixture(t), exe=process.platform==='win32'?'miaowa-core.exe':'miaowa-core';
   const bin=['release','debug'].map(mode=>path.resolve('crates/miaowa-core/target',mode,exe)).find(fs.existsSync);
   if (!bin) return t.skip('build miaowa-core first');
@@ -168,16 +168,31 @@ test('真实核心生成的快照、回收站与历史导入后可继续读写�
   };
   const b=call(src.dataDir,'create_book',{title:'端到端'}), id=b.id, chapterId=b.chapters[0].id;
   const snapshot=call(src.dataDir,'snapshot',{id}); b.chapters[0].content='<p>新稿</p>';
-  const saved=call(src.dataDir,'write_book',{book:b,expectedRev:b.rev});
+  b.dailyWordGoal=1200;
+  const saved=call(src.dataDir,'write_book',{book:b,expectedRev:b.rev,source:'agent'});
+  const restored=call(src.dataDir,'restore_chapter_version',{id,chapterId,version:1,expectedRev:saved.rev});
+  const published=call(src.dataDir,'set_chapter_state',{id,chapterId,state:'published',expectedRev:restored.rev});
+  const sourceVersions=call(src.dataDir,'list_chapter_versions',{id,chapterId});
+  assert.deepEqual(sourceVersions.items.map(v=>[v.source,v.restoredFrom]),[['restore',1],['agent',null],['human',null]]);
   const gone=call(src.dataDir,'create_book',{title:'已删除'}); call(src.dataDir,'delete_book',{id:gone.id});
   await exportZip(src);
   for (const lower of ['0.1.2','0.1.10-beta.1']) await assert.rejects(importZip({...dest,appVersion:lower}),/更高版本/);
   await importZip({...dest,checkClean:()=>call(dest.dataDir,'backup_check_clean')});
   assert.equal(call(dest.dataDir,'read_snapshot',{id,name:snapshot.name}).chapters[0].content,'');
-  assert.equal(call(dest.dataDir,'list_chapter_versions',{id,chapterId}).total,2);
+  assert.deepEqual(call(dest.dataDir,'list_chapter_versions',{id,chapterId}),sourceVersions);
+  const versionFile=path.join('book-versions',id,chapterId,'00000003.json');
+  const sourceEnvelope=JSON.parse(fs.readFileSync(path.join(src.dataDir,versionFile)));
+  assert.equal(sourceEnvelope.bodySaved,true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dest.dataDir,versionFile))),sourceEnvelope);
   assert.equal(call(dest.dataDir,'read_chapter_version',{id,chapterId,version:2}).content,'<p>新稿</p>');
   assert.ok(!call(dest.dataDir,'list_books').some(meta=>meta.id===gone.id));
-  const current=call(dest.dataDir,'read_book',{id}); current.chapters[0].content='<p>继续写</p>';
-  assert.equal(call(dest.dataDir,'write_book',{book:current,expectedRev:saved.rev}).rev,saved.rev+1);
-  assert.equal(call(dest.dataDir,'list_chapter_versions',{id,chapterId}).total,3);
+  const current=call(dest.dataDir,'read_book',{id});
+  assert.equal(current.rev,published.rev);
+  assert.equal(current.dailyWordGoal,1200);
+  assert.equal(current.chapters[0].state,'published');
+  assert.equal(current.chapters[0].content,'');
+  const unlocked=call(dest.dataDir,'set_chapter_state',{id,chapterId,state:'final',expectedRev:current.rev});
+  const editable=call(dest.dataDir,'read_book',{id}); editable.chapters[0].content='<p>继续写</p>';
+  assert.equal(call(dest.dataDir,'write_book',{book:editable,expectedRev:unlocked.rev}).rev,unlocked.rev+1);
+  assert.equal(call(dest.dataDir,'list_chapter_versions',{id,chapterId}).total,4);
 });

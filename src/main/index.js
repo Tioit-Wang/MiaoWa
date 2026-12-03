@@ -370,9 +370,15 @@ app.whenReady().then(() => {
     return result;
   });
 
-  ipcMain.handle('core:invoke', async (_e, { cmd, args }) => {
+  ipcMain.handle('core:invoke', async (event, { cmd, args }) => {
     try {
-      const data = await core.invoke(cmd, args || {});
+      if (cmd === 'set_chapter_state' || cmd === 'restore_chapter_version') {
+        if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
+          throw new Error('只能在主窗口切换章节状态或恢复版本');
+        }
+      }
+      const payload = cmd === 'write_book' || cmd === 'create_book' ? { ...args, source: 'human' } : (args || {});
+      const data = await core.invoke(cmd, payload);
       return { ok: true, data };
     } catch (err) {
       return { ok: false, error: err?.message || String(err) };
@@ -455,9 +461,9 @@ app.whenReady().then(() => {
   });
 
   const agentSender = e => e.sender===mainWindow?.webContents && e.senderFrame===e.sender.mainFrame;
-  ipcMain.handle('ai:session:list',async(e,{bookId}={})=>{
+  ipcMain.handle('ai:session:list',async(e,{bookId,cursor}={})=>{
     if(!agentSender(e)||typeof bookId!=='string'||!bookId)throw new Error('请先打开本书。');
-    return {ok:true,sessions:ai.listSessions(bookId)};
+    return cursor === undefined ? {ok:true,sessions:ai.listSessions(bookId)} : {ok:true,...ai.listSessionPage(bookId,cursor)};
   });
   ipcMain.handle('ai:session:restore',async(e,{sessionId,bookId}={})=>{
     try{

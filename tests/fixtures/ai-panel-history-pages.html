@@ -1,0 +1,74 @@
+<!doctype html><meta charset="utf-8">
+<link rel="stylesheet" href="../../src/renderer/ai-panel.css">
+<section id="panel-ai"><div id="ai-tabs" class="ai-tabs"></div><div id="ai-messages"></div></section>
+<output id="result">PENDING</output>
+<script>
+const a = Array.from({length:67}, (_,i) => ({id:'s'+(i+1), bookId:'a', title:'会话 '+(i+1), updatedAt:0, messageCount:0}));
+const b = [{id:'b1', bookId:'b', title:'另一本书', updatedAt:0, messageCount:0}];
+let gate, failNext = false;
+const requests = [], restored = [];
+window.miaowa = {ai:{
+  onEvent(){}, async closeBook(){},
+  async list(bookId, options) {
+    requests.push([bookId, options?.cursor]);
+    const records = bookId === 'a' ? a : b;
+    if (options?.cursor) await gate;
+    if (options?.cursor && failNext) { failNext = false; throw Error('模拟暂时读盘失败'); }
+    // Old callers only receive the legacy 30 rows. Simulate an overlap on the
+    // second page to verify defensive renderer deduplication and cursor advance.
+    if (!options) return {ok:true, sessions:records.slice(0,30)};
+    const start = options.cursor === 'page2' ? 29 : options.cursor === 'page3' ? 59 : 0;
+    const end = start === 29 ? 59 : start === 59 ? 67 : 30;
+    return {ok:true, sessions:records.slice(start,end), nextCursor:records.length <= end ? null : end === 30 ? 'page2' : 'page3'};
+  },
+  async restore(id,bookId){
+    const row = [...a,...b].find(r => r.id === id && r.bookId === bookId);
+    if (!row) throw Error('wrong book');
+    restored.push(id); return {ok:true, session:{...row,turns:[]}};
+  },
+}};
+</script>
+<script src="../../src/renderer/ai-panel.js"></script>
+<script>
+(async () => {
+  const q = s => document.querySelector(s), all = s => [...document.querySelectorAll(s)];
+  const check = (ok,msg) => {if(!ok) throw Error(msg);};
+  const buttons = () => all('dialog[open] .ai-history-open');
+  const clickMore = () => {
+    const button = q('dialog[open] .ai-history-more');
+    check(button && !button.hidden,'first page has no way to load older sessions');
+    button.click();
+  };
+  const tick = async () => {for(let i=0;i<20;i++) await Promise.resolve();};
+  const hold = () => {let release; gate=new Promise(r=>release=r); return () => {gate=null;release();};};
+  const open = async index => {buttons()[index].click();await tick();};
+  MW_AI.mount(); await MW_AI.setBook('a'); await MW_AI.openHistory();
+  check(buttons().length===30,'first page is not bounded');
+  failNext=true; clickMore(); await tick();
+  check(buttons().length===30 && q('dialog[open] .ai-history-page-status').textContent.includes('模拟暂时读盘失败'),'load failure lost the previous page or hid the retry');
+  q('dialog[open] .ai-history-more').focus();
+  clickMore(); await tick();
+  check(document.activeElement===buttons()[30],'keyboard focus did not move to the first new record');
+  check(buttons().length===59 && buttons()[30].querySelector('strong').textContent==='会话 31','second page lost or duplicated a record');
+  await open(30);
+  check(restored.join(',')==='s31' && q('.ai-tab.is-active')?.dataset.session==='s31','cannot reopen the 31st record');
+  await MW_AI.openHistory();
+  const releaseRefresh = hold();
+  clickMore(); clickMore(); await tick();
+  const samePage = requests.filter(([book,cursor])=>book==='a' && cursor==='page2').length;
+  check(samePage===3,'double click issued duplicate requests');
+  all('dialog[open] button').find(b=>b.textContent==='刷新').click(); await tick();
+  releaseRefresh(); await tick();
+  check(buttons().length===30,'a delayed page appended after refresh');
+  clickMore(); await tick(); clickMore(); await tick();
+  const titles=buttons().map(btn=>btn.querySelector('strong').textContent);
+  check(titles.length===67 && new Set(titles).size===67 && titles.at(-1)==='会话 67','not all older pages reachable exactly once');
+  check(q('dialog[open] .ai-history-more').hidden,'load more remains after the last page');
+  await open(66);
+  check(restored.join(',')==='s31,s67' && q('.ai-tab.is-active')?.dataset.session==='s67','cannot reopen the oldest record');
+  await MW_AI.openHistory(); const releaseSwitch=hold(); clickMore(); await tick();
+  await MW_AI.setBook('b'); await MW_AI.openHistory(); releaseSwitch(); await tick();
+  check(buttons().length===1 && buttons()[0].textContent.includes('另一本书'),'old page leaked into the next book');
+  q('#result').textContent='PASS';
+})().catch(err=>document.querySelector('#result').textContent='FAIL: '+err.message);
+</script>

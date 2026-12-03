@@ -57,6 +57,7 @@ export const DEFAULT_SETTINGS = {
   accent: 'cinnabar',
   fontSize: 17,
   lineHeight: 1.9,
+  showChapterNumbers: false,
   locale: 'zh-CN',
   mcpServers: {},
   model: {
@@ -104,6 +105,7 @@ export function normalizeSettings(input, base = DEFAULT_SETTINGS) {
     accent: oneOf(s.accent, ['cinnabar', 'ink', 'moss'], base.accent),
     fontSize: num(s.fontSize, base.fontSize, 13, 24),
     lineHeight: num(s.lineHeight, base.lineHeight, 1.5, 2.4),
+    showChapterNumbers: typeof s.showChapterNumbers === 'boolean' ? s.showChapterNumbers : base.showChapterNumbers === true,
     locale: oneOf(s.locale, ['zh-CN', 'en'], base.locale),
     ...validateExtensions(s),
     model: {

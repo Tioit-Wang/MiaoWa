@@ -41,7 +41,8 @@ export function classify(name) {
 
 function checkChapter(c) {
   check(obj(c) && safeId(c.id) && text(c.title) && text(c.content) && optionalText(c,['vol','synopsis','createdAt','updatedAt']));
-  check(c.state === undefined || ['draft','revise','final'].includes(c.state));
+  // Keep accepting legacy revise in archives; the core normalizes it on read.
+  check(c.state === undefined || ['draft','revise','final','published'].includes(c.state));
   check(c.words === undefined || integer(c.words));
   if (outsidePlainMarkup.test(c.content)) c.content = sanitizeHtml(c.content, htmlOptions);
 }

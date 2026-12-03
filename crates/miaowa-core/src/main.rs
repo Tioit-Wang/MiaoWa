@@ -13,8 +13,8 @@
 mod chapter_versions;
 
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
-use std::fs;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -109,7 +109,7 @@ fn books_dir(data: &Path) -> PathBuf {
 }
 
 fn book_path(data: &Path, id: &str) -> Result<PathBuf, String> {
-    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+    if id.is_empty() || id == "." || id.contains('/') || id.contains('\\') || id.contains(':') || id.contains("..") || id.chars().any(char::is_control) {
         return Err("非法的书籍 id".into());
     }
     Ok(books_dir(data).join(format!("{id}.json")))
@@ -133,6 +133,20 @@ fn in_trash(data: &Path, id: &str) -> bool {
         }
     }
     false
+}
+
+// Each sidecar is sequential, but separate app instances may open the same data directory.
+// Hold this OS lock across the rev check and the complete book/version transaction.
+fn library_lock(data: &Path, shared: bool) -> Result<File, String> {
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(data.join(".books.lock")).map_err(|e| format!("无法打开书库锁：{e}"))?;
+    let locked = if shared { file.lock_shared() } else { file.lock() };
+    locked.map_err(|e| format!("无法锁定书库：{e}"))?;
+    Ok(file)
+}
+
+fn explicit_chapter(args: &Value) -> Option<&str> {
+    args["chapterId"].as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
 fn write_atomic(path: &Path, value: &Value) -> Result<(), String> {
@@ -183,6 +197,9 @@ fn norm_book(mut book: Value) -> Value {
     if !book["rev"].is_i64() {
         book["rev"] = json!(0);
     }
+    if !matches!(book["dailyWordGoal"].as_u64(), Some(0..=1_000_000)) {
+        book["dailyWordGoal"] = json!(0);
+    }
 
     // ---- 章节 ----
     let mut last_vol = String::from("卷一");
@@ -203,28 +220,13 @@ fn norm_book(mut book: Value) -> Value {
             last_vol = vol.clone();
             c["vol"] = json!(vol);
 
-            // state 只允许三个值
-            let state = c["state"].as_str().unwrap_or("draft");
-            let state = match state {
-                "draft" | "revise" | "final" => state,
-                _ => "draft",
-            };
+            // 旧 revise 与未知值都按草稿迁移；旧 final 仍是定稿，并非发布。
+            let state = c["state"].as_str().filter(|s| chapter_state(s)).unwrap_or("draft");
             c["state"] = json!(state);
 
             // content 统一成字符串，并重算字数（不信任客户端传来的 words）
-            let content = match c["content"].as_str() {
-                Some(s) => s
-                    .replace("<p><br></p>", "")
-                    .replace("<p><br/></p>", "")
-                    .replace("<br>", "")
-                    .replace("<br/>", "")
-                    .trim()
-                    .to_string(),
-                None => String::new(),
-            };
-            let words = count_words(&content);
-            c["content"] = json!(content);
-            c["words"] = json!(words);
+            c["content"] = json!(normalized_content(c["content"].as_str().unwrap_or("")));
+            c["words"] = json!(count_words(c["content"].as_str().unwrap_or("")));
         }
     }
 
@@ -295,6 +297,57 @@ fn norm_book(mut book: Value) -> Value {
     book
 }
 
+fn chapter_state(state: &str) -> bool {
+    matches!(state, "draft" | "final" | "published")
+}
+
+fn normalized_content(content: &str) -> String {
+    content.replace("<p><br></p>", "").replace("<p><br/></p>", "")
+        .replace("<br>", "").replace("<br/>", "").trim().to_string()
+}
+
+fn disk_rev(book: &Value) -> i64 {
+    book["rev"].as_i64().unwrap_or(0)
+}
+
+fn check_rev(current: i64, expected: i64) -> Result<(), String> {
+    if current != expected {
+        return Err(format!("conflict: 这本书已被别处修改（磁盘 rev={current}，期望 rev={expected}）"));
+    }
+    Ok(())
+}
+
+fn stamp_book(book: &mut Value, rev: i64) -> Result<(), String> {
+    book["rev"] = json!(rev.checked_add(1).ok_or("作品 rev 超出上限")?);
+    book["updatedAt"] = json!(now_iso());
+    Ok(())
+}
+
+fn validate_chapter_write(previous: Option<&Value>, next: &Value, explicit: Option<&str>) -> Result<(), String> {
+    let mut saved = HashMap::new();
+    if let Some(chapters) = previous.and_then(|book| book["chapters"].as_array()) {
+        for c in chapters {
+            saved.entry(c["id"].as_str().unwrap_or_default()).or_insert(c);
+        }
+    }
+    for c in next["chapters"].as_array().into_iter().flatten() {
+        let id = c["id"].as_str().unwrap_or_default();
+        if let Some(old) = saved.get(id) {
+            if old["state"] != c["state"] {
+                return Err("章节状态只能由作者单独切换".into());
+            }
+            if old["state"] == "published" && (explicit == Some(id)
+                || ["content", "title", "synopsis", "vol"].iter().any(|key| old[*key] != c[*key])) {
+                return Err("发布章节不可编辑，请先切换为草稿或定稿".into());
+            }
+        } else if c["state"] == "published" || (previous.is_some() && c["state"] != "draft") {
+            // 保留首写／种子中既有的定稿，普通写入不能创建并直接发布。
+            return Err("新章节必须先保存为草稿，再由作者切换状态".into());
+        }
+    }
+    Ok(())
+}
+
 /// 从 JSON 里取整数参数（数字字符串也认），缺省或非法时用 `default`。
 fn int_arg(v: &Value, default: i64) -> i64 {
     if let Some(n) = v.as_i64() {
@@ -320,20 +373,22 @@ fn write_book_with_versions(
     book: &Value,
     previous: Option<&Value>,
     explicit: Option<&str>,
+    source: Option<chapter_versions::Source>,
 ) -> Result<(), String> {
     let book_id = book["id"].as_str().unwrap_or("");
-    let targets = if book_id.is_empty() {
-        vec![]
-    } else {
-        chapter_versions::plan(previous, book, explicit)
+    // 状态命令复用事务入口，但不产生正文版本。
+    let Some(source) = source else {
+        return write_atomic(path, book);
     };
+    let targets = chapter_versions::plan(previous, book, explicit);
+    if matches!(source, chapter_versions::Source::Restore(_)) && targets.len() != 1 {
+        return Err("无法为恢复的章节追加版本".into());
+    }
 
-    // 没有书 id 或没有要落的版本时，这就是普通的一次写书
     if targets.is_empty() {
         return write_atomic(path, book);
     }
-
-    let (_saved, pending) = chapter_versions::commit(data, book_id, &targets)
+    let (_saved, pending) = chapter_versions::commit(data, book_id, &targets, source, book["updatedAt"].as_str())
         .map_err(|e| format!("章节版本未保存，本次改动没有写入：{e}"))?;
     write_atomic(path, book).map_err(|e| {
         // `pending` 在这里随作用域结束被丢掉 → 本次落的版本自动回滚
@@ -372,6 +427,15 @@ fn check_import_target(data: &Path) -> Result<Value, String> {
 }
 
 fn handle(data: &Path, cmd: &str, args: &Value) -> Result<Value, String> {
+    let _lock = match cmd {
+        "create_book" | "write_book" | "delete_book" | "set_chapter_state" | "restore_chapter_version" => {
+            Some(library_lock(data, false)?)
+        }
+        "read_daily_chapter_pairs" | "list_chapter_versions" | "read_chapter_version" => {
+            Some(library_lock(data, true)?)
+        }
+        _ => None,
+    };
     match cmd {
         "backup_check_clean" => check_import_target(data),
         "ping" => Ok(json!({
@@ -447,7 +511,8 @@ fn handle(data: &Path, cmd: &str, args: &Value) -> Result<Value, String> {
                 &book_path(data, &id)?,
                 &book,
                 None,
-                args["chapterId"].as_str(),
+                explicit_chapter(args),
+                Some(chapter_versions::Source::from_write_args(args)),
             )?;
             Ok(book)
         }
@@ -463,35 +528,62 @@ fn handle(data: &Path, cmd: &str, args: &Value) -> Result<Value, String> {
             let id = book["id"].as_str().ok_or("缺少 book.id")?.to_string();
             let path = book_path(data, &id)?;
             // 规整后再比对章节：上一版和这一版用同一把尺子，脏字段不会造假版本
-            let on_disk = if path.exists() {
-                read_json(&path).ok().map(norm_book)
-            } else {
-                None
+            let on_disk = match fs::symlink_metadata(&path) {
+                Ok(_) => Some(norm_book(read_json(&path)?)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("无法检查作品：{e}")),
             };
             if on_disk.is_none() && in_trash(data, &id) {
                 return Err(format!("书不存在或已被删除：{id}（拒绝写回已删除的作品）"));
             }
-            let disk_rev = on_disk
-                .as_ref()
-                .map(|b| b["rev"].as_i64().unwrap_or(0))
-                .unwrap_or(0);
+            let current = on_disk.as_ref().map(disk_rev).unwrap_or(0);
             if let Some(expected) = args["expectedRev"].as_i64() {
-                if expected != disk_rev {
-                    return Err(format!(
-                        "conflict: 这本书已被别处修改（磁盘 rev={disk_rev}，期望 rev={expected}）"
-                    ));
-                }
+                check_rev(current, expected)?;
             }
-            let next_rev = std::cmp::max(disk_rev, book["rev"].as_i64().unwrap_or(0)) + 1;
-            book["rev"] = json!(next_rev);
-            book["updatedAt"] = json!(now_iso());
+            let next_from = current.max(disk_rev(&book));
+            stamp_book(&mut book, next_from)?;
             if book["createdAt"].as_str().map(|s| s.is_empty()).unwrap_or(true) {
                 if let Some(created) = on_disk.as_ref().and_then(|b| b["createdAt"].as_str()) {
                     book["createdAt"] = json!(created);
                 }
             }
             let book = norm_book(book);
-            write_book_with_versions(data, &path, &book, on_disk.as_ref(), args["chapterId"].as_str())?;
+            let explicit = explicit_chapter(args);
+            validate_chapter_write(on_disk.as_ref(), &book, explicit)?;
+            write_book_with_versions(data, &path, &book, on_disk.as_ref(), explicit,
+                Some(chapter_versions::Source::from_write_args(args)))?;
+            Ok(meta_of(&book))
+        }
+
+        "set_chapter_state" | "restore_chapter_version" => {
+            let id = args["id"].as_str().ok_or("缺少 id")?;
+            let chapter_id = args["chapterId"].as_str().ok_or("缺少 chapterId")?;
+            let expected = args["expectedRev"].as_i64().ok_or("缺少或非法的 expectedRev")?;
+            let path = book_path(data, id)?;
+            let previous = norm_book(read_json(&path)?);
+            let current = disk_rev(&previous);
+            check_rev(current, expected)?;
+            let mut book = previous.clone();
+            let chapter = book["chapters"].as_array_mut().unwrap().iter_mut()
+                .find(|c| c["id"].as_str() == Some(chapter_id)).ok_or("找不到章节")?;
+            let (explicit, source) = if cmd == "set_chapter_state" {
+                let state = args["state"].as_str().filter(|s| chapter_state(s))
+                    .ok_or("章节状态必须是 draft / final / published")?;
+                chapter["state"] = json!(state);
+                (None, None)
+            } else {
+                if chapter["state"] == "published" {
+                    return Err("发布章节不可恢复，请先切换为草稿或定稿".into());
+                }
+                let version = args["version"].as_u64().filter(|v| *v > 0).ok_or("缺少或非法的 version")?;
+                let historical = chapter_versions::read(data, id, chapter_id, version)?;
+                let content = normalized_content(historical["content"].as_str().ok_or("历史版本正文缺失")?);
+                chapter["words"] = json!(count_words(&content));
+                chapter["content"] = json!(content);
+                (Some(chapter_id), Some(chapter_versions::Source::Restore(version)))
+            };
+            stamp_book(&mut book, current)?;
+            write_book_with_versions(data, &path, &book, Some(&previous), explicit, source)?;
             Ok(meta_of(&book))
         }
 
@@ -582,6 +674,15 @@ fn handle(data: &Path, cmd: &str, args: &Value) -> Result<Value, String> {
                 }
             }
             Ok(json!({ "books": count, "words": words }))
+        }
+
+        "read_daily_chapter_pairs" => {
+            let id = args["id"].as_str().ok_or("缺少 id")?;
+            let from = args["from"].as_str().ok_or("缺少 from")?;
+            let to = args["to"].as_str().ok_or("缺少 to")?;
+            let book = norm_book(read_json(&book_path(data, id)?)?);
+            let pairs = chapter_versions::daily_pairs(data, id, &book, from, to)?;
+            Ok(json!({"rev": disk_rev(&book), "pairs": pairs}))
         }
 
         // 章节完整版本：只读，不动当前正文。翻页从最新往前，`total` 是该章所有版本数。

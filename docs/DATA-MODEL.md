@@ -24,6 +24,7 @@
   "summary": "……",             // 可选，一句话简介（AI 与书架可用）
   "createdAt": "2025-11-01T08:00:00Z",   // ISO8601 UTC
   "updatedAt": "2025-11-30T07:00:00Z",   // ISO8601 UTC，每次写入刷新
+  "dailyWordGoal": 0,                    // 整数 0–1000000，0 表示不启用
   "chapters": [ /* 章节，见下 */ ],
   "roles":    [ /* 角色，见下 */ ],
   "lore":     [ /* 设定，见下 */ ]
@@ -53,7 +54,7 @@
   "id": "c-1",                       // 必填，书内唯一
   "vol": "卷一 · 空山",               // 必填，卷名；相同 vol 连续出现即归为一卷
   "title": "第一章 雨夜来客",          // 必填
-  "state": "draft",                  // draft | revise | final
+  "state": "draft",                  // draft | final | published
   "content": "<p>……</p>",            // HTML 片段，可为空串
   "words": 169,                      // 由核心按 content 重新计算，不信任客户端
   "synopsis": "一句话概要",            // 可选，目录与 AI 摘要用
@@ -67,10 +68,10 @@
 | 值 | 显示 | 含义 |
 | --- | --- | --- |
 | `draft` | 草稿 | 默认值 |
-| `revise` | 修订中 | |
-| `final` | 已定稿 | |
+| `final` | 定稿 | 仍可编辑 |
+| `published` | 发布 | 锁定正文、标题、概要与所属卷；同卷排序不受影响 |
 
-未知值按 `draft` 处理。
+旧 `revise` 和未知值按 `draft` 处理，旧 `final` 仍为定稿，不会变成发布。作者用 `set_chapter_state` 单独切换状态；普通保存和 Agent 工具不能变更既有章节状态。新章节从草稿开始（首写导入/种子可保留定稿），普通写入不能直接创建发布章。发布期间不能编辑、覆盖、追加或恢复正文。
 
 ### 为什么「卷」不是独立对象
 
@@ -169,6 +170,7 @@
 4. `state` 非法时归为 `draft`
 5. `id` 只在缺失时补，已存在则**永不改写**（外部引用靠它）
 6. 写入是原子的：先写 `<name>.json.tmp`，再 rename 覆盖
+7. `dailyWordGoal` 必须为 0–1000000 的整数；缺失、不合法或越界时按 0 处理
 
 ## 迁移策略
 
@@ -186,9 +188,12 @@
 | `list_books` | — | 元信息数组（含 `chapters/words/roles/lore` 计数），按 `updatedAt` 倒序 |
 | `read_book` | `{id}` | 整本书 |
 | `create_book` | `{title, genre?, status?, color?}` | 新书 |
-| `write_book` | `{book, expectedRev?, chapterId?}` | 保存后返回含新 rev 的元信息；变更章节保存完整版本，指定 chapterId 也可为未变章节留版 |
+| `write_book` | `{book, expectedRev?, chapterId?}` | 保存后返回含新 rev 的元信息；变更章节保存完整版本，指定可编辑的 chapterId 也可为未变章节留版 |
+| `set_chapter_state` | `{id, chapterId, state, expectedRev}` | 仅切换状态，不写正文版本；返回含新 rev、updatedAt 的元信息 |
+| `restore_chapter_version` | `{id, chapterId, version, expectedRev}` | 取历史正文并重算字数，保留当下属性；即使正文相同也追加恢复版；返回含新 rev、updatedAt 的元信息 |
+| `read_daily_chapter_pairs` | `{id, from, to}` | `{rev, pairs: [{chapterId,before,after}]}`，正文为 HTML 字符串 |
 | `delete_book` | `{id, expectedRev?}` | 版本校验通过后移入 trash/ |
-| `list_chapter_versions` | `{id, chapterId, page?, pageSize?}` | 倒序的一页版本摘要与总数，不含正文 |
+| `list_chapter_versions` | `{id, chapterId, page?, pageSize?}` | 倒序的一页版本摘要与总数，含 `source` 和 `restoredFrom`，不含正文 |
 | `read_chapter_version` | `{id, chapterId, version}` | 该版本完整章节对象 |
 | `snapshot` | `{id, label?}` | 快照文件路径 |
 | `list_snapshots` | `{id}` | 快照列表 |
@@ -197,6 +202,14 @@
 
 请求/响应都是一行 JSON：`{"id":1,"cmd":"read_book","args":{"id":"b-demo-1"}}`
 → `{"id":1,"ok":true,"data":{…}}`。
+
+### 版本与每日进度
+
+- 版本文件在 `book-versions/<id>/<chapterId>/<version>.json`，包含完整 `chapter`、UTC 秒级 `savedAt` 和 `version`。
+- `source` 为 `human`（人工）、`agent`（Agent）、`restore`（恢复）或 `baseline`（首次修改旧章时补录原稿）。恢复版带 `restoredFrom`；旧版本没有来源时列表为 `null`，不推测作者。
+- 书与历史按同一写入事务提交：rev 冲突不会产生版本，落书失败时回滚本次新增版本。同一数据目录的多个侧车共享写入锁。
+- 每日日期边界由调用方按本地日计算，再传 UTC 秒级 ISO8601（例如 `2026-07-10T16:00:00Z`）；区间为 `[from, to)`。核心按当前已保存书的活跃章节及版本号取日内第一、最后一次真实正文保存；不是累加所有修订。少于两次或首尾 HTML 相同则不返回。
+- 新版本用 `bodySaved` 区分正文写入与只改属性、建空章或补录。显式正文保存（包括恢复）也会计作一次，即使内容未变。无可信来源或缺少该标记的旧历史仍可查看或恢复，但不计进度，不用时间戳猜测是否为补录。
 
 ## 本地技能库
 
@@ -220,7 +233,7 @@ YAML 的 `disable-model-invocation: true` 表示**仅用户可主动调用**，�
 | `books/<id>.json` | 保留 ID、rev、元数据、完整章节、角色近况与设定，作为新文件加入，不走 `write_book`，不生成新版本。 |
 | `trash/<id>-<毫秒>.json` | 保持删除状态，不复活为在架作品。 |
 | `snapshots/<id>/<毫秒>.json` | 保留 `{at,label,book}` 信封。 |
-| `book-versions/<id>/<chapterId>/<version>.json` | 保留版本号（至少 8 位补零）、`savedAt` 及完整历史章节；当前正文无需仍含该章。 |
+| `book-versions/<id>/<chapterId>/<version>.json` | 保留版本号（至少 8 位补零）、`savedAt`、来源/正文保存元信息及完整历史章节；当前正文无需仍含该章。 |
 | `skills/.enabled.json` | 按书 ID 的启用名单。只迁移名字，目标机上已安装的同名技能可能生效；不迁移任何技能文件。 |
 | `settings.json` | **仅在含配置模式存在**。覆盖外观、语言、引导状态、模型参数、服务商/模型列表与当前模型，而非向目标列表追加。其他设置保留本机值。 |
 

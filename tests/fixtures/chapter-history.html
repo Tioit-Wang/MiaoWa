@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>章节版本历史 · 测试</title>
+<link rel="stylesheet" href="../../src/renderer/styles.css">
+<link rel="stylesheet" href="../../src/renderer/settings.css">
+<link rel="stylesheet" href="../../src/renderer/chapter-history.css">
+<script defer src="../../src/renderer/chapter-diff.js"></script>
+<script defer src="../../src/renderer/editor-tools.js"></script>
+</head><body><button id="open">打开版本历史</button><output id="result">RUNNING</output>
+<script>
+const q = selector => document.querySelector(selector);
+const qa = selector => [...document.querySelectorAll(selector)];
+const version = n => q('.chapter-version[data-version="' + n + '"]');
+const check = (ok, message) => { if (!ok) throw Error(message); };
+const until = async (predicate, label) => {
+  for (let i = 0; i < 100; i++) {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  throw Error('Timeout: ' + label);
+};
+const deferred = () => {
+  let resolve;
+  const promise = new Promise(r => { resolve = r; });
+  return {promise, resolve};
+};
+const transcript = '<p>江面微雨，船沿渡口缓行。</p>'.repeat(95);
+const chapters = new Map(Array.from({length:45}, (_, i) => [i+1, {
+  title: '渡口 ' + (i+1), content: '<p>正文版本 ' + (i+1) + '</p>' + transcript,
+  vol:'上卷', state:'draft', synopsis:'尚未相遇', words:1100,
+}]));
+Object.assign(chapters.get(45), {
+  title:'<新渡口>', state:'revise', vol:'下卷', synopsis:'同行',
+  content:'<p>改写的正文&lt;字面标记&gt;<br>另起一行</p>' + transcript +
+    '<img src="unavailable" onerror="window.renderedHtml = true"><svg onload="window.renderedHtml = true"></svg><script>window.renderedHtml = true;</' + 'script>',
+});
+const sources = new Map([[45,'human'], [44,'agent'], [43,'restore'], [41,'restore']]);
+const restored = new Map([[43,11]]);
+const log = {pages:[], reads:[], restores:[], confirms:[], queues:[], flushes:0};
+const pageGates = new Map(), readGates = new Map();
+let live = {...chapters.get(45)}, rev = 7;
+let confirmAnswer = false, failList = false, failRead = false, failRestore = false, failFlush = false, rejectQueue = false;
+window.miaowa = {
+  confirm: async options => { log.confirms.push(options); return confirmAnswer; },
+  invoke: async (command, args) => {
+    check(args.id === 'book-a' && args.chapterId === 'c1', 'wrong command target');
+    if (command === 'list_chapter_versions') {
+      const {page, pageSize} = args;
+      log.pages.push(page);
+      check(pageSize === 20, 'unexpected page size');
+      if (failList) throw Error('磁盘不可用');
+      const order = [...chapters.keys()].reverse();
+      const items = order.slice((page-1)*pageSize, page*pageSize).map(version => ({version,
+        ...Object.fromEntries(['words','title'].map(key => [key, chapters.get(version)[key]])),
+        savedAt:'2026-01-02T03:04:05Z', source:sources.get(version), restoredFrom:restored.get(version),
+      }));
+      await pageGates.get(page)?.promise;
+      return {items, total:order.length};
+    }
+    if (command === 'read_chapter_version') {
+      log.reads.push(args.version);
+      if (failRead) throw Error('文件不可读');
+      await readGates.get(args.version)?.promise;
+      return structuredClone(chapters.get(args.version));
+    }
+    if (command === 'restore_chapter_version') {
+      log.restores.push(args);
+      if (failRestore) throw Error('版本冲突');
+      check(args.expectedRev === rev, 'wrong expected revision');
+      const source = chapters.get(args.version);
+      live = {...live, content:source.content, words:source.words};
+      const id = Math.max(...chapters.keys())+1;
+      chapters.set(id, {...live});
+      sources.set(id, 'restore');
+      restored.set(id, args.version);
+      return {rev:++rev};
+    }
+    throw Error('unexpected: ' + command);
+  },
+};
+window.MW_FLUSH_BOOK = async () => { log.flushes++; return !failFlush; };
+window.MW_RUN_BOOK_MUTATION = async (id, callback) => {
+  log.queues.push(id);
+  if (rejectQueue) return false;
+  return callback({rev});
+};
+window.addEventListener('DOMContentLoaded', async () => {
+  const scenario = location.hash.slice(1);
+  const result = q('#result');
+  const status = () => q('.book-dialog-status');
+  const preview = () => q('.chapter-version-preview');
+  const listStatus = () => q('.chapter-history-list-status');
+  const restoreButton = () => q('.chapter-history-diff .chapter-history-pane-head button');
+  const more = () => q('.chapter-history-versions .chapter-history-pane-head button');
+  const selected = () => q('.chapter-version[aria-pressed="true"]')?.dataset.version;
+  const open = state => {
+    q('#open').focus();
+    return MW_EDITOR_TOOLS.history('book-a', 'c1', '<渡口>', state || 'draft');
+  };
+  const close = async () => {
+    q('.book-dialog-head button').click();
+    await until(() => !q('.chapter-history'), 'close removal');
+    check(document.activeElement === q('#open'), 'focus not returned');
+  };
+  const compared = title => until(() => q('.chapter-history-diff h3')?.textContent === title && !preview().hasAttribute('aria-busy'), title);
+  const rendered = () => compared('v44 → v45');
+  q('#open').onclick = () => void open();
+  if (!scenario) return;
+  try {
+    if (scenario === 'desktop' || scenario === 'compact') {
+      if (scenario === 'compact') document.documentElement.dataset.theme = 'dark';
+      await open();
+      await rendered();
+      const dialog = q('.chapter-history'), left = q('.chapter-history-versions'), right = q('.chapter-history-diff');
+      const a = left.getBoundingClientRect(), b = right.getBoundingClientRect(), d = dialog.getBoundingClientRect();
+      check(dialog.matches(':modal') && dialog.getAttribute('aria-label').includes('<渡口>'), 'not an accessible modal');
+      check(d.left >= 0 && d.top >= 0 && d.right <= innerWidth && d.bottom <= innerHeight, 'dialog outside viewport');
+      check(scenario === 'compact' ? a.bottom <= b.top && a.width === b.width : a.right <= b.left && a.top === b.top, 'wrong pane layout');
+      const scroller = q('.chapter-history-list-scroll');
+      check(scroller.scrollHeight > scroller.clientHeight && preview().scrollHeight > preview().clientHeight, 'panes not independently scrollable');
+      check(preview().clientHeight >= 55 && preview().scrollWidth === preview().clientWidth, 'diff inaccessible in viewport');
+      const y = preview().getBoundingClientRect().top;
+      scroller.scrollTop = 220;
+      check(scroller.scrollTop > 0 && preview().scrollTop === 0 && preview().getBoundingClientRect().top === y, 'list scrolled the diff');
+      preview().scrollTop = 320;
+      check(preview().scrollTop > 0 && scroller.scrollTop === 220, 'diff scrolled list');
+      check(selected() === '45' && qa('.chapter-version').length === 20, 'wrong default version');
+      for (const [n,label] of [[45,'手动保存'],[44,'Agent 修改'],[43,'恢复自 v11'],[42,'来源未知'],[41,'版本恢复']]) check(version(n).textContent.includes(label), 'missing source ' + label);
+      check(version(45).textContent.includes('<新渡口>') && version(45).textContent.includes('1100 字') && version(45).querySelector('time').dateTime === '2026-01-02T03:04:05Z', 'missing row details');
+      check(q('.chapter-history-legend ins').textContent === '新增' && q('.chapter-history-legend del').textContent === '移除', 'missing legend');
+      const added = getComputedStyle(q('.chapter-history-prose ins')), removed = getComputedStyle(q('.chapter-history-prose del'));
+      check(added.textDecorationLine === 'underline' && removed.textDecorationLine === 'line-through' && added.backgroundColor !== removed.backgroundColor, 'diff appearance missing');
+      check(q('.chapter-history-metadata').textContent.includes('状态草稿 → 修订中') && q('.chapter-history-metadata').textContent.includes('分卷上卷 → 下卷') && q('.chapter-history-metadata').textContent.includes('概要尚未相遇 → 同行'), 'metadata diff missing');
+      const currentText = [...q('.chapter-history-prose').childNodes].filter(n => n.nodeName !== 'DEL').map(n => n.textContent).join('');
+      check(currentText.includes('<字面标记>\n另起一行') && !preview().querySelector('script,img,svg') && !window.renderedHtml, 'content was not rendered as inert text');
+      await close();
+    } else if (scenario === 'pagination') {
+      await open();
+      await rendered();
+      const next = deferred();
+      pageGates.set(2, next);
+      version(26).click();
+      await until(() => log.pages.includes(2), 'automatic next page block');
+      check(more().disabled && restoreButton().disabled, 'busy controls not disabled');
+      const slow = deferred();
+      readGates.set(42, slow);
+      version(43).click();
+      version(40).click();
+      await compared('v39 → v40');
+      next.resolve();
+      slow.resolve();
+      await until(() => !!version(6), 'page append');
+      await new Promise(resolve => setTimeout(resolve, 20));
+      check(q('.chapter-history-diff h3').textContent === 'v39 → v40' && selected() === '40' && log.pages.join() === '1,2', 'stale comparison won or duplicated a request');
+      version(26).click();
+      await compared('v25 → v26');
+      more().click();
+      await until(() => !!version(1) && more().hidden, 'manual pagination');
+      version(1).click();
+      await compared('v1 · 初始版本');
+      check(preview().querySelector('ins') && !preview().querySelector('del') && q('.chapter-history-summary').textContent === '全部为新增内容' && qa('.chapter-version').length === 45, 'first version misrepresented');
+    } else if (scenario === 'errors') {
+      failFlush = true;
+      await open();
+      check(listStatus().textContent.includes('保存冲突') && !log.pages.length, 'unflushed history read');
+      failFlush = false;
+      failList = true;
+      listStatus().querySelector('button').click();
+      await until(() => listStatus().textContent.includes('磁盘不可用'), 'list failure');
+      failList = false;
+      failRead = true;
+      listStatus().querySelector('button').click();
+      await until(() => preview().textContent.includes('文件不可读'), 'read failure');
+      check(restoreButton().disabled, 'restore available on failure');
+      failRead = false;
+      preview().querySelector('button').click();
+      await rendered();
+      failList = true;
+      more().click();
+      await until(() => listStatus().textContent.includes('加载更多失败'), 'pagination failure');
+      check(selected() === '45' && q('.chapter-history-diff h3').textContent === 'v44 → v45', 'page failure replaced comparison');
+      failList = false;
+      listStatus().querySelector('button').click();
+      await until(() => !!version(25), 'page retry');
+      await close();
+      chapters.clear();
+      await open();
+      check(listStatus().textContent.includes('没有可读取的版本') && preview().textContent.includes('有版本记录后') && restoreButton().disabled, 'empty history state missing');
+    } else if (scenario === 'restore') {
+      await open();
+      await rendered();
+      version(43).click();
+      await compared('v42 → v43');
+      restoreButton().click();
+      await until(() => log.confirms.length === 1 && !restoreButton().disabled, 'cancel response');
+      check(log.confirms[0].message.includes('v43') && log.confirms[0].message.includes('标题') && !log.queues.length, 'confirmation not scoped or cancel wrote');
+      confirmAnswer = true;
+      rejectQueue = true;
+      restoreButton().click();
+      await until(() => status().textContent.includes('保存冲突'), 'queue failure');
+      check(!log.restores.length && selected() === '43', 'queue failure invoked restore');
+      rejectQueue = false;
+      failRestore = true;
+      restoreButton().click();
+      await until(() => status().textContent.includes('版本冲突') && !restoreButton().disabled, 'restore error');
+      check(!version(46) && selected() === '43' && rev === 7, 'failed restore looked successful');
+      failRestore = false;
+      const before = {...live};
+      const pending = deferred();
+      pageGates.set(2, pending);
+      more().click();
+      await until(() => log.pages.includes(2), 'stale page pending');
+      restoreButton().click();
+      await compared('v45 → v46');
+      pending.resolve();
+      await new Promise(resolve => setTimeout(resolve, 20));
+      check(log.queues.every(id => id === 'book-a') && JSON.stringify(log.restores.at(-1)) === JSON.stringify({id:'book-a', chapterId:'c1', version:43, expectedRev:7}), 'wrong restore request');
+      check(log.pages.join() === '1,2,1' && qa('.chapter-version').length === 20 && !version(25), 'stale page reached refreshed list');
+      check(selected() === '46' && version(46).textContent.includes('恢复自 v43') && status().textContent.includes('已恢复 v43'), 'success did not select new record');
+      check(live.content === chapters.get(43).content && ['title','vol','state','synopsis'].every(key => live[key] === before[key]), 'restore did not preserve current metadata');
+    } else if (scenario === 'published') {
+      await open('published');
+      await rendered();
+      check(restoreButton().hidden && restoreButton().disabled && getComputedStyle(restoreButton()).display === 'none', 'published restore visible');
+      check(status().textContent.includes('已发布') && status().textContent.includes('不能恢复'), 'read-only reason missing');
+      restoreButton().dispatchEvent(new MouseEvent('click'));
+      version(44).click();
+      await compared('v43 → v44');
+      check(!log.confirms.length && !log.queues.length && !log.restores.length, 'published action reached mutation');
+    } else throw Error('Unknown scenario ' + scenario);
+    result.textContent = 'PASS';
+  } catch (error) { result.textContent = 'FAIL: ' + error.message; }
+}, {once:true});
+</script></body></html>

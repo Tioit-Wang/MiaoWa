@@ -144,6 +144,7 @@ test('library_create 建书并通知 onMutate(kind=library, create)', async () =
   const res = await byName('library_create').execute('t1', { title: '新书', genre: '志怪', status: '连载中' });
   assert.equal(res.details.title, '新书');
   assert.equal(core.store.size, 1);
+  assert.equal(core.calls.find(c => c.cmd === 'create_book').args.source, 'agent');
   assert.equal(events.length, 1);
   assert.equal(events[0].change.kind, 'library');
   assert.equal(events[0].change.action, 'create');
@@ -165,6 +166,7 @@ test('library_update 改书名并带上 expectedRev 做乐观锁', async () => {
   const w = writes(core).at(-1);
   assert.equal(typeof w.args.expectedRev, 'number');
   assert.equal(w.args.expectedRev, 3);
+  assert.equal(w.args.source, 'agent');
   assert.equal(core.store.get('b-1').rev, 4);
 });
 
@@ -321,6 +323,7 @@ test('检测到别人先写（conflict）时重读重试，不静默覆盖', asy
     '外部写入的角色必须还在'
   );
   assert.equal(writes(core).length, 2, '一次冲突 + 一次重试');
+  assert.ok(writes(core).every(w => w.args.source === 'agent'));
   assert.equal(saved.rev, 5);
 });
 
@@ -368,19 +371,21 @@ test('章节 CRUD 仍可用：新建 / 写入 / 追加 / 改属性 / 目录', as
 
   await byName('chapter_read').execute('read',{chapter:id});
   await byName('chapter_write').execute('t2', { chapter: id, content: '第一段\n\n第二段' });
+  assert.equal(writes(core).at(-1).args.chapterId, id);
   let saved = core.store.get('b-1');
   const target = saved.chapters.find((c) => c.id === id);
   assert.equal(target.content, '<p>第一段</p><p>第二段</p>');
 
   await byName('chapter_read').execute('read',{chapter:id});
   await byName('chapter_append').execute('t3', { chapter: id, content: '第三段' });
+  assert.equal(writes(core).at(-1).args.chapterId, id);
   saved = core.store.get('b-1');
   assert.equal(saved.chapters.find((c) => c.id === id).content, '<p>第一段</p><p>第二段</p><p>第三段</p>');
 
   await byName('chapter_read').execute('read',{chapter:id});
-  await byName('chapter_update').execute('t4', { chapter: id, state: 'final', vol: '卷二' });
+  await byName('chapter_update').execute('t4', { chapter: id, vol: '卷二' });
   saved = core.store.get('b-1');
-  assert.equal(saved.chapters.find((c) => c.id === id).state, 'final');
+  assert.equal(saved.chapters.find((c) => c.id === id).state, 'draft');
   assert.equal(saved.chapters.find((c) => c.id === id).vol, '卷二');
 
   const outline = await byName('novel_outline').execute('t5', {});
@@ -392,7 +397,33 @@ test('章节 CRUD 仍可用：新建 / 写入 / 追加 / 改属性 / 目录', as
   const many = await byName('chapter_read_many').execute('t7', { chapters: ['第一章 雨夜来客', '第三章 供品'] });
   assert.equal(many.details.ids.length, 2);
 
-  await assert.rejects(() => byName('chapter_update').execute('t8', { chapter: id, state: '瞎写' }), /状态必须是/);
+  assert.equal(byName('chapter_update').parameters.properties.state, undefined);
+  for (const state of ['瞎写', 'published', 'draft', '', null]) {
+    await assert.rejects(() => byName('chapter_update').execute('t8', { chapter: id, state }), /章节状态只能由作者切换/);
+  }
+  assert.equal(writes(core).length, 4);
+});
+
+test('发布章不能被 Agent 覆盖、追加或改属性；等用户解锁才能写', async () => {
+  const seed = seedBook();
+  const chapter = seed.chapters[0].id;
+  seed.chapters[0].state = 'published';
+  const core = makeCore([seed]);
+  const { byName } = createNovelTools({ bridge: core, bookId: seed.id });
+  await byName('chapter_read').execute('read', { chapter });
+  await assert.rejects(byName('chapter_write').execute('write', { chapter, content: '覆盖' }), /发布章节不可覆盖/);
+  await assert.rejects(byName('chapter_append').execute('append', { chapter, content: '追加' }), /发布章节不可追加/);
+  await assert.rejects(byName('chapter_update').execute('update', { chapter, title: '改名' }), /发布章节不可编辑/);
+  assert.equal(writes(core).length, 0);
+  assert.equal(byName('set_chapter_state'), null);
+  assert.equal(byName('restore_chapter_version'), null);
+  const saved = core.store.get(seed.id);
+  saved.chapters[0].state = 'final';
+  saved.rev += 1;
+  await byName('chapter_read').execute('read-again', { chapter });
+  await byName('chapter_append').execute('append', { chapter, content: '解除发布后可以追加' });
+  assert.match(core.store.get(seed.id).chapters[0].content, /解除发布后可以追加/);
+  assert.equal(writes(core).at(-1).args.source, 'agent');
 });
 
 test('角色 / 设定 CRUD：读、改、追加近况、别名', async () => {

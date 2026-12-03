@@ -40,6 +40,67 @@
     }
     return {book, bind, save, get dirty() {return dirty;}};
   }
+  const dailyGoalSelector = '[data-book-daily-goal]';
+  const dailyGoalViews = new WeakMap();
+  window.addEventListener('mw:localechange', () => {
+    for (const panel of document.querySelectorAll(dailyGoalSelector)) dailyGoalViews.get(panel)?.();
+  });
+
+  function bindDailyGoal(container, book) {
+    const panel = container.matches(dailyGoalSelector) ? container : container.querySelector(dailyGoalSelector);
+    if (!panel || !book) return;
+    const label = document.createElement('label'), row = document.createElement('div');
+    const input = document.createElement('input'), save = document.createElement('button');
+    const title = document.createElement('span'), status = document.createElement('p');
+    label.className = 'st-svc-field';
+    row.className = 'st-input-row';
+    input.className = 'st-input';
+    input.type = 'text';
+    input.inputMode = 'numeric';
+    input.value = String(book.dailyWordGoal ?? 0);
+    label.append(title, input);
+    save.type = 'button'; save.className = 'st-btn';
+    status.className = 'cap-note'; status.setAttribute('role', 'status');
+    row.append(label, save);
+    panel.replaceChildren(row, status);
+
+    let statusKey, statusVars;
+    const renderStatus = () => { status.textContent = statusKey ? t('dailyGoal.' + statusKey, statusVars) : ''; };
+    const renderLabels = () => {
+      title.textContent = t('dailyGoal.label');
+      save.textContent = t('dailyGoal.save');
+      renderStatus();
+    };
+    const setStatus = (key, vars) => { statusKey = key; statusVars = vars; renderStatus(); };
+    dailyGoalViews.set(panel, renderLabels);
+    renderLabels();
+
+    input.oninput = () => { setStatus(); input.removeAttribute('aria-invalid'); };
+    input.onkeydown = event => {
+      if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); save.click(); }
+    };
+    save.onclick = async () => {
+      const value = input.value.trim(), goal = Number(value);
+      if (!/^\d+$/.test(value) || !Number.isInteger(goal) || goal > 1_000_000) {
+        setStatus('invalid');
+        input.setAttribute('aria-invalid', 'true'); input.focus(); return;
+      }
+      input.disabled = save.disabled = true;
+      setStatus('saving');
+      try {
+        // Studio owns the latest book/revision and refreshes after persistence;
+        // the settings dialog's book snapshot may already be stale.
+        if (await window.MW_SET_DAILY_GOAL(book.id, goal) === false) throw Error(t('book.changed'));
+        if (!row.isConnected) return;
+        input.value = String(goal);
+        setStatus('saved');
+      } catch (err) {
+        setStatus('failed', {error: err?.message || String(err)});
+      } finally {
+        input.disabled = save.disabled = false;
+      }
+    };
+  }
   function transferHtml() {
     return '<h3 class="st-section-title">' + t('nav.data') + '</h3>' +
       '<p class="st-section-desc">' + t('data.desc') + '</p>' +
@@ -67,5 +128,5 @@
       } catch (err) { status.textContent = err.message; } finally { lock(false); }
     };
   }
-  window.MW_LIBRARY_SETTINGS = {openBook, transferHtml, bindTransfer};
+  window.MW_LIBRARY_SETTINGS = {openBook, transferHtml, bindTransfer, bindDailyGoal};
 })();

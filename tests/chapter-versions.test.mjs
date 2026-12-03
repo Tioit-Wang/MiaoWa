@@ -14,7 +14,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, statSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, statSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
@@ -38,8 +38,8 @@ const needsCore = (name, fn) =>
 
 /* ---------------- 侧车会话 ---------------- */
 
-function session() {
-  const dir = mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'miaowa-cv-'));
+function session(sharedDir) {
+  const dir = sharedDir ?? mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'miaowa-cv-'));
   const proc = spawn(BIN, [`--data-dir=${dir}`], {
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -89,7 +89,7 @@ function session() {
 
   const close = () => {
     proc.kill();
-    rmSync(dir, { recursive: true, force: true });
+    if (!sharedDir) rmSync(dir, { recursive: true, force: true });
   };
 
   return { dir, raw, call, close, errors: () => errs.join('') };
@@ -437,4 +437,184 @@ needsCore('版本目录写不进去：整次保存失败，正文不更新也不
     if (blocked) rmSync(blocked, { force: true });
     c.close();
   }
+});
+
+/* ---------------- 来源、发布锁和追加式恢复 ---------------- */
+
+needsCore('章节恢复仅取正文，追加来源版本；状态命令不写正文版本', async () => {
+  const c = session();
+  try {
+    const book = await c.call('create_book', { title: '旧稿' });
+    const key = { id: book.id, chapterId: book.chapters[0].id };
+    book.chapters[0].content = '<p>甲</p>';
+    let meta = await c.call('write_book', { book, expectedRev: book.rev, source: 'human' });
+    const later = await c.call('read_book', { id: book.id });
+    Object.assign(later.chapters[0], { content: '<p>乙</p>', title: '新标题', vol: '新卷', synopsis: '新概要' });
+    meta = await c.call('write_book', { book: later, expectedRev: meta.rev, source: 'agent' });
+    meta = await c.call('set_chapter_state', { ...key, state: 'final', expectedRev: meta.rev });
+    assert.equal(typeof meta.updatedAt, 'string');
+    assert.deepEqual((await c.call('list_chapter_versions', key)).items.map(v => v.source), ['agent', 'human', 'human']);
+
+    for (const [args, error] of [
+      [{ version: 2 }, /expectedRev/],
+      [{ version: 2, expectedRev: meta.rev - 1 }, /conflict/],
+      [{ version: 200, expectedRev: meta.rev }, /读取章节版本失败/],
+    ]) await assert.rejects(c.call('restore_chapter_version', { ...key, ...args }), error);
+    assert.equal((await c.call('read_book', { id: book.id })).rev, meta.rev);
+    assert.equal((await c.call('list_chapter_versions', key)).total, 3);
+
+    for (let i = 0; i < 2; i++) {
+      const rev = meta.rev;
+      meta = await c.call('restore_chapter_version', { ...key, version: 2, expectedRev: rev, source: 'agent' });
+      assert.equal(meta.rev, rev + 1);
+    }
+    const restored = (await c.call('read_book', { id: book.id })).chapters[0];
+    assert.deepEqual(restored, { ...later.chapters[0], state: 'final', content: '<p>甲</p>', words: 1 });
+    const { items } = await c.call('list_chapter_versions', key);
+    assert.deepEqual(items.slice(0, 2).map(v => [v.version, v.source, v.restoredFrom]), [[5, 'restore', 2], [4, 'restore', 2]]);
+    assert.deepEqual(await c.call('read_chapter_version', { ...key, version: 5 }), restored);
+    assert.equal((await c.call('read_chapter_version', { ...key, version: 2 })).state, 'draft');
+  } finally { c.close(); }
+});
+
+needsCore('普通写入不得改状态或编辑发布章；同卷排序和作品属性仍可保存', async () => {
+  const c = session();
+  try {
+    const id = 'bold';
+    const key = { id, chapterId: 'c-1' };
+    const legacy = seedBook();
+    legacy.chapters[0].state = 'revise';
+    legacy.chapters[1].state = 'final';
+    seedBookFile(c.dir, legacy);
+    const before = await c.call('read_book', { id });
+    assert.deepEqual(before.chapters.map(v => v.state), ['draft', 'final']);
+    assert.equal(before.dailyWordGoal, 0);
+    for (const state of ['final', 'published']) {
+      const forged = structuredClone(before);
+      forged.chapters[0].state = state;
+      await assert.rejects(c.call('write_book', { book: forged, expectedRev: before.rev }), /状态只能/);
+    }
+    for (const args of [{}, { expectedRev: before.rev - 1 }, { state: 'revise', expectedRev: before.rev }]) {
+      await assert.rejects(c.call('set_chapter_state', { ...key, state: 'published', ...args }), /expectedRev|conflict|状态必须/);
+    }
+    assert.deepEqual(await c.call('read_book', { id }), before);
+    const publishedMeta = await c.call('set_chapter_state', { ...key, state: 'published', expectedRev: before.rev });
+    const published = await c.call('read_book', { id });
+    for (const [field, value] of Object.entries({ content: '<p>覆盖</p>', title: '改标题', synopsis: '改概要', vol: '改卷', state: 'draft' })) {
+      const next = structuredClone(published);
+      next.chapters[0][field] = value;
+      await assert.rejects(c.call('write_book', { book: next, expectedRev: publishedMeta.rev, source: 'agent' }), /发布章节|状态只能/);
+    }
+    await assert.rejects(c.call('write_book', { book: published, expectedRev: published.rev, chapterId: 'c-1' }), /发布章节/);
+    await assert.rejects(c.call('restore_chapter_version', { ...key, version: 1, expectedRev: published.rev }), /发布章节/);
+    const added = structuredClone(published);
+    added.chapters.push({ ...published.chapters[0], id: 'c-new' });
+    await assert.rejects(c.call('write_book', { book: added, expectedRev: published.rev }), /新章节/);
+    assert.deepEqual(await c.call('read_book', { id }), published);
+    assert.equal((await c.call('list_chapter_versions', key)).total, 0);
+
+    published.chapters.reverse();
+    published.dailyWordGoal = 1_000_000;
+    const next = await c.call('write_book', { book: published, expectedRev: published.rev });
+    assert.equal((await c.call('list_chapter_versions', key)).total, 0);
+    assert.equal((await c.call('read_book', { id })).dailyWordGoal, 1_000_000);
+    const unlocked = await c.call('set_chapter_state', { ...key, state: 'final', expectedRev: next.rev });
+    const edit = await c.call('read_book', { id });
+    edit.chapters[1].content = '<p>解除发布后续写</p>';
+    edit.dailyWordGoal = 1_000_001;
+    await c.call('write_book', { book: edit, expectedRev: unlocked.rev });
+    assert.equal((await c.call('read_book', { id })).dailyWordGoal, 0);
+    assert.deepEqual((await c.call('list_chapter_versions', key)).items.map(v => v.source), ['human', 'baseline']);
+
+    const first = { ...legacy, id: 'first', rev: 0, dailyWordGoal: 12.5 };
+    first.chapters[0].state = 'published';
+    await assert.rejects(c.call('write_book', { book: first, expectedRev: 0 }), /新章节/);
+    first.chapters[0].state = 'revise';
+    await c.call('write_book', { book: first, expectedRev: 0 });
+    const seeded = await c.call('read_book', { id: first.id });
+    assert.deepEqual(seeded.chapters.map(v => v.state), ['draft', 'final']);
+    assert.equal(seeded.dailyWordGoal, 0);
+  } finally { c.close(); }
+});
+
+needsCore('每日进度以活跃章节的首末真实正文保存为准，不累计中途版本', async () => {
+  const c = session();
+  try {
+    const initial = seedBook();
+    const { id } = initial;
+    for (const n of [3, 4, 5]) initial.chapters.push({ ...initial.chapters[0], id: 'c-' + n });
+    seedBookFile(c.dir, initial);
+    const write = async (edit, args = {}) => {
+      const book = await c.call('read_book', { id });
+      edit(book);
+      return c.call('write_book', { book, expectedRev: book.rev, ...args });
+    };
+    await write(b => { for (const ch of b.chapters.slice(0, 4)) ch.content = '<p>第一份实存</p>'; });
+    await write(b => { b.chapters[0].content = '<p>中途改动很多</p>'; b.chapters[2].content = '<p>即将删除</p>'; b.chapters[3].content = '<p>后来撤销</p>'; }, { source: 'agent' });
+    await write(b => { b.chapters[0].content = '<p>最后一稿</p>'; b.chapters[3].content = '<p>第一份实存</p>'; });
+    await write(b => { b.chapters[1].title = '只改属性，不算正文保存'; });
+    await write(b => { b.chapters[0].content = '<p>次日稿</p>'; b.chapters.splice(2, 1); });
+    const day = { id, from: '2026-07-10T16:00:00Z', to: '2026-07-11T16:00:00Z' };
+    const version = (ch, v) => path.join(c.dir, 'book-versions', id, ch, String(v).padStart(8, '0') + '.json');
+    for (const ch of ['c-1', 'c-2', 'c-3', 'c-4']) {
+      for (const file of versionFiles(c.dir, id, ch)) {
+        const p = version(ch, Number(file.slice(0, -5)));
+        const raw = readFileSync(p, 'utf8');
+        const at = p === version('c-1', 5) ? day.to : p === version('c-1', 3) ? '2026-07-10T17:00:00Z' : day.from;
+        writeFileSync(p, raw.replace(/"savedAt":"[^"]+"/, '"savedAt":"' + at + '"'));
+      }
+    }
+    const old = version('c-5', 1);
+    mkdirSync(path.dirname(old), { recursive: true });
+    for (const v of [1, 2]) writeFileSync(version('c-5', v), JSON.stringify({
+      version: v, savedAt: day.from, chapter: { ...initial.chapters[4], content: '<p>旧稿' + v + '</p>' },
+    }, null, 2));
+    assert.equal((await c.call('list_chapter_versions', { id, chapterId: 'c-5' })).items[0].source, null);
+    const rev = (await c.call('read_book', { id })).rev;
+    assert.deepEqual(await c.call('read_daily_chapter_pairs', day), {
+      rev, pairs: [{ chapterId: 'c-1', before: '<p>第一份实存</p>', after: '<p>最后一稿</p>' }],
+    });
+    assert.deepEqual(await c.call('read_daily_chapter_pairs', { ...day, from: day.to, to: '2026-07-12T16:00:00Z' }), { rev, pairs: [] });
+    await assert.rejects(c.call('read_daily_chapter_pairs', { ...day, from: day.to }), /ISO8601/);
+    await assert.rejects(c.call('read_daily_chapter_pairs', { ...day, from: '2026-02-30T16:00:00Z' }), /ISO8601/);
+  } finally { c.close(); }
+});
+
+needsCore('两个侧车用同一 rev 竞争：发布与普通保存只能成功其一', async () => {
+  const a = session();
+  const b = session(a.dir);
+  try {
+    const book = await a.call('create_book', { title: '竞争写入' });
+    const { id, rev } = book;
+    const key = { id, chapterId: book.chapters[0].id };
+    book.chapters[0].content = '<p>并发正文</p>';
+    const [normal, state] = await Promise.all([
+      a.raw('write_book', { book, expectedRev: rev }),
+      b.raw('set_chapter_state', { ...key, state: 'published', expectedRev: rev }),
+    ]);
+    assert.notEqual(normal.ok, state.ok);
+    assert.match((normal.ok ? state : normal).error, /^conflict:/);
+    const saved = await b.call('read_book', { id });
+    assert.equal(saved.rev, rev + 1);
+    assert.equal(saved.chapters[0].state, state.ok ? 'published' : 'draft');
+    assert.equal(saved.chapters[0].content, normal.ok ? book.chapters[0].content : '');
+    assert.equal((await a.call('list_chapter_versions', key)).total, normal.ok ? 2 : 1);
+  } finally { b.close(); a.close(); }
+});
+
+needsCore('恢复已追加版本后若书写入失败，回滚新版本且不推进 rev', async () => {
+  const c = session();
+  try {
+    const book = await c.call('create_book', { title: '恢复回滚' });
+    const key = { id: book.id, chapterId: book.chapters[0].id };
+    book.chapters[0].content = '<p>当前稿</p>';
+    const { rev } = await c.call('write_book', { book, expectedRev: book.rev });
+    const saved = await c.call('read_book', { id: book.id });
+    const filenames = versionFiles(c.dir, book.id, key.chapterId);
+    mkdirSync(path.join(c.dir, 'books', book.id + '.json.tmp'));
+    await assert.rejects(c.call('restore_chapter_version', { ...key, version: 1, expectedRev: rev }), /章节版本已回滚/);
+    await assert.rejects(c.call('set_chapter_state', { ...key, state: 'published', expectedRev: rev }), /写入失败/);
+    assert.deepEqual(await c.call('read_book', { id: book.id }), saved);
+    assert.deepEqual(versionFiles(c.dir, book.id, key.chapterId), filenames);
+  } finally { c.close(); }
 });

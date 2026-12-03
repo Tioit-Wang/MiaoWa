@@ -1,0 +1,242 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>写作台回归测试</title>
+<output id="result">WAIT</output>
+<script>
+function mockDesktop() {
+  const chapter = (id, vol, title, content = '<p>正文</p>') => ({ id, vol, title, content, words: 2, state: 'draft' });
+  const books = {
+    a: { id: 'a', title: '甲', rev: 7, dailyWordGoal: 0, roles: [], lore: [], chapters: [chapter('c1', '上卷', ' 第一章·渡口 '), chapter('c2', '上卷', '雾中'), chapter('c3', '下卷', '归途')] },
+    b: { id: 'b', title: '乙', rev: 2, dailyWordGoal: 0, roles: [], lore: [], chapters: [chapter('c4', '卷一', '来信')] },
+  };
+  const calls = [], goals = [], history = [];
+  let settings = { onboardingDone: true, theme: 'light', accent: 'cinnabar', fontSize: 17, lineHeight: 1.9, locale: 'zh-CN' };
+  const mock = window.mock = { books, calls, goals, history };
+  window.MW_DAILY_GOAL = { refresh: goal => goals.push(goal) };
+  window.MW_EDITOR_TOOLS = { history: (...args) => history.push(args), clockBook() {}, setScope() {}, input() {}, clockTick() {} };
+  window.miaowa = {
+    win: {}, info: async () => ({ version: 'test', dataDir: 'fixture' }),
+    settings: { get: async () => structuredClone(settings), set: async patch => (settings = { ...settings, ...patch }) },
+    projectSkills: { list: async () => ({ skills: [] }) },
+    invoke: async (cmd, args) => {
+      if (cmd === 'list_books') return Object.values(books).map(({ id, title }) => ({ id, title }));
+      const id = args.id || args.book.id;
+      if (cmd === 'read_book') {
+        if (mock.failNextRead) { mock.failNextRead = false; throw Error('测试：回读暂时失败'); }
+        if (mock.staleNextRead) { const stale = mock.staleNextRead; mock.staleNextRead = null; return stale; }
+        return structuredClone(books[id]);
+      }
+      args = structuredClone(args);
+      calls.push({ cmd, ...args });
+      const book = books[id];
+      if (args.expectedRev !== book.rev) throw Error('revision mismatch');
+      if (cmd === 'write_book') {
+        for (const old of book.chapters.filter(ch => ch.state === 'published')) {
+          const next = args.book.chapters.find(ch => ch.id === old.id);
+          if (args.chapterId === old.id || next.title !== old.title || next.content !== old.content) throw Error('published chapter write');
+        }
+        books[id] = { ...args.book, rev: book.rev + 1 };
+      } else if (cmd === 'set_chapter_state') {
+        if (mock.rejectState) throw Error('测试：版本冲突');
+        if (mock.stateGate) await mock.stateGate;
+        book.chapters.find(ch => ch.id === args.chapterId).state = args.state;
+        book.rev++;
+      } else if (cmd === 'restore_chapter_version') {
+        book.chapters.find(ch => ch.id === args.chapterId).content = '<p>已恢复</p>';
+        book.rev++;
+      } else throw Error('Unexpected: ' + cmd);
+      return { rev: books[id].rev };
+    },
+  };
+}
+
+async function exerciseStudio() {
+  const q = s => document.querySelector(s);
+  const check = (ok, detail) => { if (!ok) throw Error(detail); };
+  const until = async fn => {
+    for (let i = 0; i < 100; i++) {
+      if (fn()) return;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    throw Error('未就绪：' + fn);
+  };
+  const row = id => q('#nav [data-chapter-id="' + id + '"]');
+  const ids = () => BOOK.chapters.map(ch => ch.id).join(',');
+  const { calls, goals, books } = mock;
+  await until(() => window.MW_RUN_BOOK_MUTATION && q('#btn-settings'));
+  await openBook('a');
+  const doc = q('#doc'), heading = q('#doc h1'), p = q('#doc p'), nav = q('#nav');
+  const title = ' 第一章·渡口 ';
+  const headingNumber = () => getComputedStyle(q('#doc h1'), '::before').content;
+  check(!q('#btn-toggle-nav') && q('#pill-catalog') && q('#daily-goal').hidden, '写作台装配');
+  check(headingNumber() === 'none' && getComputedStyle(row('c1').querySelector('.chapter-number')).display === 'none', '默认不编号');
+  await MW_SETTINGS.open('appearance');
+  const toggle = q('#st-pane [data-show-chapter-numbers]');
+  check(toggle && !toggle.checked, '编号开关');
+  const selection = getSelection();
+  selection.collapse(p.firstChild, 1);
+  toggle.click();
+  check(getSelection().anchorNode === p.firstChild && getSelection().anchorOffset === 1 && nav.contains(row('c1')) && q('#doc h1') === heading, '切换编号不重建或移动选区');
+  check(headingNumber().includes('第1章') && row('c3').querySelector('.chapter-number').textContent === '第3章', '全书编号');
+  check(heading.textContent === title && currentChapter().title === title && q('#foot-chars').textContent === '2', '编号不计入标题和字数');
+  await MW_SETTINGS.close();
+  check((await miaowa.settings.get()).showChapterNumbers === true, '编号设置即时落盘');
+
+  function drag(source, target, { after = false, cancel = false } = {}) {
+    const transfer = new DataTransfer(), from = row(source);
+    const point = target.getBoundingClientRect();
+    const fire = (type, node) => node.dispatchEvent(new DragEvent(type, {
+      bubbles: true, cancelable: true, dataTransfer: transfer, clientY: point.top + (after ? point.height - 1 : 1),
+    }));
+    const first = nav.firstElementChild, writes = calls.length;
+    fire('dragstart', from);
+    const accepts = !fire('dragover', target);
+    check(nav.firstElementChild === first && calls.length === writes, '拖动中只更新提示');
+    const prevented = !cancel && !fire('drop', target);
+    fire('dragend', from.isConnected ? from : nav);
+    check(!nav.querySelector('.drop-before, .drop-after, .is-dragging'), '清理拖动提示');
+    return { accepts, prevented };
+  }
+  check(drag('c1', row('c2'), { after: true, cancel: true }).accepts, '同卷插入提示');
+  check(!drag('c1', row('c2')).accepts && !drag('c1', row('c3')).accepts && ids() === 'c1,c2,c3' && calls.length === 0, '取消、原位和跨卷不写');
+  check(drag('c1', p).prevented && calls.length === 0, '禁止目录拖放插入正文');
+  check(drag('c1', q('#composer-shell')).accepts && MW_COMPOSER.read().refs[0]?.id === 'c1' && calls.length === 0, '兼容 AI 复制引用');
+  const scroll = q('#ed-scroll');
+  scroll.style.maxHeight = '250px'; scroll.scrollTop = 60;
+  const top = scroll.scrollTop;
+  const observer = new MutationObserver(() => {});
+  observer.observe(nav, { childList: true });
+  check(drag('c1', row('c2'), { after: true }).accepts && ids() === 'c2,c1,c3', '结构视图排序');
+  check(observer.takeRecords().length === 1, '有效 drop 只重绘目录一次'); observer.disconnect();
+  check(q('#doc p') === p && scroll.scrollTop === top && currentChapter().id === 'c1' && headingNumber().includes('第2章'), '排序保留当前章、正文与滚动');
+  await MW_FLUSH_BOOK();
+  check(calls.length === 1 && calls[0].expectedRev === 7 && books.a.chapters[1].title === title, '排序按版本保存且不改标题');
+  q('[data-mode="outline"]').click();
+  const rect = selector => row('c1').querySelector(selector).getBoundingClientRect();
+  const outline = row('c1').getBoundingClientRect();
+  const numberRect = rect('.chapter-number'), titleRect = rect('.nm'), excerptRect = rect('.nav-excerpt');
+  const middle = r => r.top + r.height / 2;
+  check(titleRect.left >= numberRect.right && Math.abs(middle(titleRect) - middle(numberRect)) <= 1 &&
+    titleRect.width >= outline.width / 2,
+    '大纲标题应与编号同行且有足够宽度：编号 x=' + numberRect.x + '/y=' + numberRect.y +
+    '，标题 x=' + titleRect.x + '/y=' + titleRect.y + '/w=' + titleRect.width);
+  check(Math.abs(excerptRect.left - titleRect.left) <= 1 && excerptRect.top >= titleRect.bottom,
+    '大纲摘要应在标题下方对齐');
+  const settings = await miaowa.settings.get();
+  MW_SETTINGS.apply({ ...settings, showChapterNumbers: false });
+  const unnumbered = rect('.nm');
+  check(rect('.chapter-number').width === 0 && unnumbered.left < titleRect.left &&
+    unnumbered.width > titleRect.width && Math.abs(rect('.nav-excerpt').left - unnumbered.left) <= 1,
+    '隐藏编号时标题和摘要恢复原有两列布局');
+  MW_SETTINGS.apply(settings);
+  check(row('c1').classList.contains('outline') && drag('c1', row('c2')).accepts && ids() === 'c1,c2,c3', '大纲视图排序');
+  await MW_FLUSH_BOOK();
+
+  const state = q('#chapter-state');
+  const choose = value => { state.value = value; state.dispatchEvent(new Event('change')); };
+  const edit = text => { q('#doc p').textContent = text; doc.dispatchEvent(new Event('input', { bubbles: true })); };
+  check([...state.options].map(o => o.value).join(',') === 'draft,final,published', '仅三种状态');
+  edit('正文已改');
+  choose('published');
+  await MW_FLUSH_BOOK();
+  const writes = calls.slice(-2);
+  check(writes[0].cmd === 'write_book' && writes[1].cmd === 'set_chapter_state' && writes[1].expectedRev === writes[0].expectedRev + 1, '先保存正文再发布');
+  check(state.value === 'published' && doc.contentEditable === 'false' && books.a.chapters[0].content === '<p>正文已改</p>', '发布成功后正文只读');
+  q('#btn-chapter-history').click();
+  check(mock.history.at(-1)[3] === 'published', '历史记录接收已发布状态');
+  const oldCallCount = calls.length;
+  edit('不应写回'); heading.textContent = '不应改标题';
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true, cancelable: true }));
+  await MW_RELOAD_BOOK();
+  check(calls.length === oldCallCount && q('#doc h1').textContent === title && q('#doc p').textContent === '正文已改', '已发布章捕获、快捷键和重载不写回');
+  mock.rejectState = true;
+  choose('draft'); await MW_FLUSH_BOOK();
+  check(state.value === 'published' && doc.contentEditable === 'false' && q('#toast').textContent.includes('版本冲突'), '失败保留状态并报告');
+  mock.rejectState = false;
+
+  let release;
+  mock.stateGate = new Promise(resolve => { release = resolve; });
+  const rev = books.a.rev;
+  choose('draft');
+  await until(() => state.disabled);
+  row('c2').click();
+  const restore = MW_RUN_BOOK_MUTATION('a', book => miaowa.invoke('restore_chapter_version', { id: 'a', chapterId: 'c2', version: 1, expectedRev: book.rev ?? 0 }));
+  const goal = MW_SET_DAILY_GOAL('a', 450);
+  release();
+  check((await restore).rev === rev + 2 && (await goal).rev === rev + 3, '状态、恢复和每日目标串行');
+  check(currentChapter().id === 'c2' && q('#doc p').textContent === '已恢复' && doc.contentEditable === 'true', '切章时只同步当前章');
+  check(MW_BOOK_SETTINGS_CONTEXT().dailyWordGoal === 450 && goals.at(-1).rev === books.a.rev, '每日目标与持久化版本同步');
+
+  // The sidecar committed before the renderer's read failed.
+  mock.failNextRead = true;
+  const beforePublish = books.a.rev;
+  const publish = MW_RUN_BOOK_MUTATION('a', book => miaowa.invoke('set_chapter_state', {
+    id: 'a', chapterId: 'c2', state: 'published', expectedRev: book.rev,
+  }));
+  // Catch here so the first failure diagnoses the old UI reopening the editor.
+  const result = await publish.catch(error => error);
+  const retry = q('#retry-book-read');
+  check(books.a.rev === beforePublish + 1 && doc.contentEditable === 'false' && state.disabled,
+    '回读失败后旧版本必须保持只读，不能重新编辑');
+  check(result.rev === books.a.rev && retry && !retry.hidden && getComputedStyle(retry).display !== 'none' &&
+    q('#save-text').textContent.includes('已保存'), '已提交应返回新 rev，并显示可重试读取的已保存状态');
+  const beforeRetry = calls.length;
+  edit('不应回写旧稿');
+  check(await MW_FLUSH_BOOK('c2') === false && await MW_PREPARE_WRITE('a') === false, '旧版本不能手动保存或交给 Agent 写入');
+  await MW_SET_DAILY_GOAL('a', 500).then(() => { throw Error('不应写旧版本'); }, error =>
+    check(error.message.includes('读取'), '回读完成前拒绝后续变更'));
+  check(calls.length === beforeRetry, '冻结期间无冲突写入');
+  retry.click();
+  await until(() => !state.disabled);
+  check(calls.length === beforeRetry && BOOK.rev === books.a.rev && retry.hidden, '重试只读盘，不重复执行已提交变更');
+  check(currentChapter().id === 'c2' && row('c2').classList.contains('is-active') && state.value === 'published' &&
+    doc.contentEditable === 'false' && q('#doc p').textContent === '已恢复', '恢复后保留当前章并应用发布只读');
+  choose('draft'); await MW_FLUSH_BOOK();
+  check(doc.contentEditable === 'true' && calls.at(-1).expectedRev === beforePublish + 1, '退出发布按新版本写入');
+  edit('恢复后可编辑'); await MW_FLUSH_BOOK();
+  check(books.a.chapters[1].content === '<p>恢复后可编辑</p>', '恢复后可正常保存');
+
+  const stale = structuredClone(books.a);
+  mock.staleNextRead = stale;
+  choose('final');
+  await until(() => !retry.hidden && !retry.disabled);
+  const beforeShelf = calls.length;
+  await backToShelf();
+  check(BOOK === null && !q('#studio').classList.contains('is-active') && calls.length === beforeShelf,
+    '待回读时切回书架不要求写旧稿');
+  mock.staleNextRead = stale;
+  await openBook('a');
+  check(BOOK === null && calls.length === beforeShelf, '重新打开也不能接受低于已提交版本的读盘结果');
+  await openBook('a');
+  check(BOOK.rev === books.a.rev && retry.hidden && doc.contentEditable === 'true' && calls.length === beforeShelf &&
+    currentChapter().id === 'c2' && row('c2').classList.contains('is-active') && state.value === 'final',
+    '从书架重新打开读到已提交版本并恢复选中章节');
+  const n = calls.length;
+  try { await MW_SET_DAILY_GOAL('a', 1.5); throw Error('应拒绝小数目标'); } catch (error) { check(error.message.includes('整数'), '目标校验'); }
+  const switching = openBook('b');
+  await MW_SET_DAILY_GOAL('a', 40).then(() => { throw Error('不应写旧书'); }, error => check(error.message.includes('切换'), '切书使旧写入失效'));
+  await switching;
+  check(BOOK.id === 'b' && calls.length === n && books.a.dailyWordGoal === 450, '未写错书');
+  books.b.chapters[0].content = '<p>Agent 修改</p>'; books.b.rev++;
+  await MW_RELOAD_BOOK();
+  check(q('#doc p').textContent === 'Agent 修改' && goals.at(-1).rev === books.b.rev, 'Agent 重载刷新目标');
+  await backToShelf();
+  check(goals.at(-1) === null && MW_BOOK_SETTINGS_CONTEXT() === null, '返回书架清空目标');
+}
+
+(async () => {
+  const url = new URL('../../src/renderer/index.html', location.href);
+  const html = await (await fetch(url)).text();
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  doc.querySelector('meta[http-equiv="Content-Security-Policy"]').remove();
+  const base = doc.createElement('base'); base.href = url.href; doc.head.prepend(base);
+  const keep = new Set(['i18n.js', 'model-profiles-ui.js', 'library-settings.js', 'settings.js', 'inline-composer.js', 'nav-context.js', 'app.js']);
+  for (const el of doc.querySelectorAll('script[src]')) if (!keep.has(el.getAttribute('src').split('/').at(-1))) el.remove();
+  const setup = doc.createElement('script'); setup.textContent = '(' + mockDesktop + ')()'; doc.body.prepend(setup);
+  const result = doc.createElement('output'); result.id = 'result'; result.textContent = 'WAIT'; doc.body.append(result);
+  const run = doc.createElement('script');
+  run.textContent = '(' + exerciseStudio + ')().then(() => document.querySelector("#result").textContent = "PASS", e => document.querySelector("#result").textContent = e.stack)';
+  doc.body.append(run);
+  document.open(); document.write('<!doctype html>' + doc.documentElement.outerHTML); document.close();
+})().catch(e => { document.querySelector('#result').textContent = e.stack; });
+</script>

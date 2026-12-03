@@ -19,3 +19,16 @@ test('diff reconstructs both versions for insert, delete, equal, moved paragraph
     assert.equal(parts.filter(p=>p.type!=='del').map(p=>p.text).join(''),b);
   }
 });
+
+test('first revision is a single insertion and neighboring equal paragraphs remain context', () => {
+  const first = '渡口\n\n沈舟等待。\n沈舟等到清晨。\n';
+  const second = first.replace('沈舟等待。', '沈舟听雨。');
+  const initial = [...diff('', first)];
+  assert.equal(initial.length, 1);
+  assert.equal(initial[0].type, 'add');
+  assert.equal(initial[0].text, first);
+  const changed = [...diff(first, second)];
+  assert.equal(changed.filter(p => p.type === 'del').map(p => p.text).join(''), '等待');
+  assert.equal(changed.filter(p => p.type === 'add').map(p => p.text).join(''), '听雨');
+  assert.ok(changed.at(-1).text.endsWith('\n沈舟等到清晨。\n'));
+});

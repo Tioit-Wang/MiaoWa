@@ -18,7 +18,7 @@
       .replace(/"/g, '&quot;');
 
   const SECTIONS = ['appearance', 'language', 'model', 'network', 'skills', 'mcp', 'book', 'data', 'about'];
-  const APPEARANCE = ['theme', 'accent', 'fontSize', 'lineHeight'];
+  const APPEARANCE = ['theme', 'accent', 'fontSize', 'lineHeight', 'showChapterNumbers'];
 
   const THEMES = [
     { id: 'light', labelKey: 'settings.appearance.themeLight', paper: '#ffffff', ink: '#1d1d1f' },
@@ -67,6 +67,7 @@
     accent: 'cinnabar',
     fontSize: 17,
     lineHeight: 1.9,
+    showChapterNumbers: false,
     locale: 'zh-CN',
     mcpServers: {},
     providers: DEFAULT_PROVIDERS,
@@ -167,6 +168,7 @@
     root.setAttribute('data-accent', s.accent);
     root.style.setProperty('--doc-font-size', s.fontSize + 'px');
     root.style.setProperty('--doc-line-height', String(s.lineHeight));
+    root.toggleAttribute('data-show-chapter-numbers', s.showChapterNumbers === true);
     if (window.MW_I18N) {
       window.MW_I18N.setLocale(s.locale);
       window.MW_I18N.apply(document);
@@ -236,7 +238,11 @@
         '<div class="st-range-row"><input class="st-range" type="range" min="1.6" max="2.2" step="0.05" data-range="lineHeight" value="' +
           s.lineHeight + '"><span class="st-range-val">' + Number(s.lineHeight).toFixed(2) + '</span></div>',
         ''
-      )
+      ) +
+      row(T('settings.appearance.showChapterNumbers'),
+        '<label class="st-switch"><input type="checkbox" role="switch" data-show-chapter-numbers aria-label="' +
+          esc(T('settings.appearance.showChapterNumbers')) + '"' + (s.showChapterNumbers === true ? ' checked' : '') +
+          '><span></span></label>')
     );
   }
 
@@ -270,6 +276,7 @@
   function hydrate(raw) {
     const src = raw && typeof raw === 'object' ? raw : {};
     const merged = merge(DEFAULTS, src);
+    merged.showChapterNumbers = src.showChapterNumbers === true;
     const state = MP.normalizeState(src);
     // 名字留空时回退成预设名，输入框选模的分组标题因此不会是空串
     merged.providers = state.providers.map((p) => ({ ...p, name: p.name || MP.presetLabel(p.providerId) }));
@@ -999,7 +1006,7 @@
     skills: () => window.MW_EXTENSIONS_UI.skillsHtml(),
     mcp: s => mcp().html(s),
     book: () => '<h3 class="st-section-title">' + esc(bookPrefs.book?.title ?? T('settings.nav.book')) + '</h3>' +
-      (bookPrefs.book ? '<h4>' + esc(T('settings.book.skills')) + '</h4><p class="st-help">' + esc(T('settings.book.hint')) +
+      (bookPrefs.book ? '<div data-book-daily-goal></div><h4>' + esc(T('settings.book.skills')) + '</h4><p class="st-help">' + esc(T('settings.book.hint')) +
         '</p><div data-book-skills>' + esc(T('common.loading')) + '</div>' : '<p class="st-help">' + esc(T('settings.book.none')) + '</p>'),
     data: () => window.MW_LIBRARY_SETTINGS.transferHtml(),
     about: () => sectionAbout(),
@@ -1067,7 +1074,12 @@
     if (active === 'skills') window.MW_EXTENSIONS_UI.bindSkills(pane);
     if (active === 'mcp') mcp().bind(pane,ctx);
     if (active === 'model') bindModelSection(pane);
-    if (active === 'book') bookPrefs.bind(pane);
+    if (active === 'book') {
+      bookPrefs.bind(pane);
+      const current = window.MW_BOOK_SETTINGS_CONTEXT?.();
+      const goal = pane.querySelector('[data-book-daily-goal]');
+      if (goal && current?.id === bookPrefs.book?.id) window.MW_LIBRARY_SETTINGS.bindDailyGoal?.(goal, current);
+    }
     if (active === 'data') window.MW_LIBRARY_SETTINGS.bindTransfer(pane, {
       before: async importing => {
         await appearanceWrite;
@@ -1113,6 +1125,11 @@
 
   function bindPane(pane, ctx) {
     const { getDraft, patch, rerender } = ctx;
+    const chapters = pane.querySelector('[data-show-chapter-numbers]');
+    chapters?.addEventListener('change', () => {
+      patch({ showChapterNumbers: chapters.checked });
+      applySettings(getDraft());
+    });
 
     pane.querySelectorAll('[data-seg]').forEach((group) => {
       group.addEventListener('click', (e) => {
@@ -1510,7 +1527,6 @@
   function injectButton() {
     if (document.getElementById('btn-settings')) return true;
     const group = HQ('.titlebar .tb-group');
-    const anchor = document.getElementById('btn-toggle-nav');
     if (!group) return false;
     const btn = document.createElement('button');
     btn.className = 'tb-btn';
@@ -1520,8 +1536,7 @@
     btn.setAttribute('aria-label', T('settings.title'));
     btn.innerHTML = GEAR_SVG;
     btn.addEventListener('click', () => open());
-    if (anchor && anchor.parentElement === group) group.insertBefore(btn, anchor);
-    else group.appendChild(btn);
+    group.appendChild(btn);
     return true;
   }
 

@@ -23,11 +23,26 @@
       loading: '载入中…',
     },
 
+    dailyGoal: {
+      today: '今日',
+      loading: '正在统计今日字数…',
+      unavailable: '今日字数统计暂不可用',
+      progress: '每日字数目标',
+    },
+
     settings: {
       title: '设置',
       subtitle: '偏好保存在本机，不上传。',
       nav: { appearance: '外观', language: '语言', model: '模型', network: '网络', skills: '技能', mcp: 'MCP 服务', book: '本书设置', data: '数据迁移', about: '关于' },
       book: { skills: '书本技能', hint: '勾选要在本书中使用的技能，点保存生效。新发现的技能默认关闭。', none: '打开一本书后，可在这里配置它的技能。', empty: '没有发现可用技能。', changed: '当前书本已变更，请重新打开设置。' },
+      dailyGoal: {
+        label: '每日字数目标（0 表示不启用目标）',
+        save: '保存目标',
+        invalid: '请输入 0–1,000,000 的整数。',
+        saving: '正在保存…',
+        saved: '已保存目标。',
+        failed: '目标保存失败：{error}',
+      },
       data: { discard: '导入成功后将放弃未保存的设置，继续吗？', desc: '使用妙蛙 ZIP 在同版本之间迁移，或从旧版本迁入新版本。', export: '导出 ZIP', import: '导入 ZIP', warning: 'ZIP 未加密，包含在架作品、历史版本、回收站稿件和每本书启用的技能名。请妥善保管。', include: '同时导出外观、语言和模型配置（不含密钥、代理、MCP 或本机技能路径）', clean: '只能导入到干净的书库：不能有作品、历史、回收站或书本技能记录。作品只新增；包内配置将覆盖本机的对应项目。导入成功将关闭设置，放弃尚未保存的草稿。', working: '等待操作完成…', canceled: '已取消，未修改数据。', imported: '导入完成，新增 {count} 本在架作品。', exported: '导出完成，共 {count} 本在架作品。' },
       save: '保存',
       cancel: '取消',
@@ -51,6 +66,7 @@
         fontSize: '正文字号',
         fontSizeHint: '只影响正文编辑区。',
         lineHeight: '行距',
+        showChapterNumbers: '显示章节编号',
       },
 
       language: {
@@ -217,11 +233,26 @@
       loading: 'Loading…',
     },
 
+    dailyGoal: {
+      today: 'Today',
+      loading: 'Calculating today’s writing…',
+      unavailable: 'Today’s word count is unavailable',
+      progress: 'Daily writing goal',
+    },
+
     settings: {
       title: 'Settings',
       subtitle: 'Preferences stay on this machine.',
       nav: { appearance: 'Appearance', language: 'Language', model: 'Model', network: 'Network', skills: 'Skills', mcp: 'MCP servers', book: 'Book settings', data: 'Data transfer', about: 'About' },
       book: { skills: 'Book skills', hint: 'Select skills for this book and click Save. Newly discovered skills are off by default.', none: 'Open a book to configure its skills.', empty: 'No skills found.', changed: 'The current book changed. Reopen settings.' },
+      dailyGoal: {
+        label: 'Daily writing goal (0 disables the target)',
+        save: 'Save goal',
+        invalid: 'Enter a whole number from 0 to 1,000,000.',
+        saving: 'Saving…',
+        saved: 'Goal saved.',
+        failed: 'Could not save goal: {error}',
+      },
       data: { discard: 'Discard unsaved settings if the import succeeds?', desc: 'Move a MiaoWa ZIP between matching versions or from an older version to a newer one.', export: 'Export ZIP', import: 'Import ZIP', warning: 'ZIPs are not encrypted. They include books, revision history, trashed manuscripts and enabled skill names.', include: 'Include appearance, language and model preferences (no keys, proxy, MCP or local skill paths)', clean: 'Import requires an empty library with no books, history, trash or book skill records. Books are added; included preferences replace their local counterparts. A successful import closes settings and discards unsaved drafts.', working: 'Waiting for operation…', canceled: 'Canceled. Nothing changed.', imported: 'Import complete: {count} books added to the shelf.', exported: 'Export complete: {count} books on the shelf.' },
       save: 'Save',
       cancel: 'Cancel',
@@ -245,6 +276,7 @@
         fontSize: 'Body size',
         fontSizeHint: 'Affects the editor only.',
         lineHeight: 'Line height',
+        showChapterNumbers: 'Show chapter numbers',
       },
 
       language: {
@@ -411,12 +443,14 @@
       { id: 'en', label: 'English' },
     ],
     setLocale(next) {
+      const previous = api.locale;
       api.locale = DICT[next] ? next : 'zh-CN';
       try {
         document.documentElement.setAttribute('lang', api.locale);
       } catch {
         /* ignore */
       }
+      if (api.locale !== previous) window.dispatchEvent(new Event('mw:localechange'));
       return api.locale;
     },
     t(key, vars) {

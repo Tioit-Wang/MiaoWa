@@ -54,7 +54,12 @@ function toast(msg) {
 /* ---------- 保存 ---------- */
 let saveTimer = null;
 let dirty = false;
-let pendingSave = null;
+let bookJobs = Promise.resolve();
+let bookSession = 0;
+let bookWriteLocked = false;
+// Keep the revision floor even if the user leaves the studio before recovery.
+const committedBookReads = new Map();
+const pendingBookRead = () => committedBookReads.get(BOOK?.id);
 
 function markDirty() {
   $('#save-dot')?.classList.add('saving');
@@ -66,27 +71,128 @@ function syncSaved(text) {
   const t = $('#save-text');
   if (t) t.textContent = text || '已保存 ' + nowHM();
 }
-async function flushSave(chapterId = null) {
+function queueBookJob(run) {
+  const job = bookJobs.then(run);
+  bookJobs = job.catch(() => {});
+  return job;
+}
+
+function refreshDailyGoal(book = BOOK) {
+  window.MW_DAILY_GOAL?.refresh(book && { id: book.id, dailyWordGoal: book.dailyWordGoal, rev: book.rev });
+}
+
+async function saveBook(chapterId = null) {
   clearTimeout(saveTimer);
-  while (pendingSave) if (!(await pendingSave)) return false;
-  if (!BOOK || (!dirty && !chapterId)) return true;
+  if (!BOOK) return true;
+  if (pendingBookRead()) return false;
+  // Manual snapshots are only for editable chapters. An ordinary book save
+  // may still carry edits to other chapters or the directory.
+  if (!BOOK.chapters.some(ch => ch.id === chapterId && ch.state !== 'published')) chapterId = null;
+  if (!dirty && !chapterId) return true;
   const target = BOOK;
   dirty = false;
-  pendingSave = (async () => {
+  try {
+    const meta = await api.invoke('write_book', { book: target, expectedRev: target.rev ?? 0, ...(chapterId ? { chapterId } : {}) });
+    target.rev = meta.rev;
+    if (!dirty) syncSaved();
+    refreshDailyGoal();
+    return true;
+  } catch (e) {
+    dirty = true; syncSaved('未保存');
+    toast('保存失败，已保留编辑内容：' + e.message);
+    return false;
+  }
+}
+
+function flushSave(chapterId = null) {
+  const session = bookSession;
+  return queueBookJob(async () => {
+    if (session !== bookSession) return true;
+    if (!(await saveBook(chapterId))) return false;
+    while (dirty) if (!(await saveBook())) return false;
+    return true;
+  });
+}
+
+function setBookWriteLocked(inProgress) {
+  const pending = pendingBookRead();
+  bookWriteLocked = inProgress || Boolean(pending);
+  syncChapterState();
+  const entity = $('#entity-body');
+  if (entity) entity.inert = bookWriteLocked;
+  const retry = $('#retry-book-read');
+  if (retry) {
+    retry.hidden = !pending;
+    retry.disabled = inProgress;
+  }
+}
+
+async function readBookSnapshot(id, minRev = 0) {
+  const book = await api.invoke('read_book', { id });
+  if (!book || book.id !== id || (book.rev ?? 0) < minRev) throw Error('未读取到已保存的版本。');
+  return book;
+}
+
+function rememberPendingSelection() {
+  const pending = pendingBookRead();
+  if (pending) pending.chapterId = currentChapter()?.id;
+}
+
+async function readCommittedBook() {
+  const id = BOOK.id, { rev } = pendingBookRead();
+  try {
+    syncBookFromDisk(await readBookSnapshot(id, rev));
+  } catch (e) {
+    syncSaved('已保存 · 待回读');
+    toast('修改已保存，读取失败：' + e.message);
+    return false;
+  }
+  committedBookReads.delete(id);
+  syncSaved();
+  return true;
+}
+
+async function retryCommittedBookRead() {
+  if (!pendingBookRead()) return;
+  setBookWriteLocked(true);
+  try { return await readCommittedBook(); }
+  finally { setBookWriteLocked(false); }
+}
+
+function retryBookRead() {
+  const session = bookSession;
+  return queueBookJob(() => {
+    if (session === bookSession) return retryCommittedBookRead();
+  });
+}
+
+function runBookMutation(bookId, write) {
+  const session = bookSession;
+  return queueBookJob(async () => {
+    if (!BOOK || BOOK.id !== bookId || session !== bookSession) throw Error('当前作品已切换。');
+    if (pendingBookRead()) throw Error('作品已保存，等待重新读取后才能继续修改。');
+    if (captureChapter()) scheduleSave();
+    setBookWriteLocked(true);
     try {
-      const meta = await api.invoke('write_book', { book: target, expectedRev: target.rev ?? 0, ...(chapterId ? {chapterId} : {}) });
-      target.rev = meta.rev;
-      if (!dirty && BOOK === target) syncSaved();
-      return true;
-    } catch (e) {
-      dirty = true; syncSaved('未保存');
-      toast('保存失败，已保留编辑内容：' + e.message);
-      return false;
-    } finally { pendingSave = null; }
-  })();
-  return pendingSave;
+      if (!(await saveBook())) throw Error('请先解决当前的保存冲突。');
+      const meta = await write(structuredClone(BOOK));
+      committedBookReads.set(bookId, { rev: meta.rev, chapterId: currentChapter()?.id });
+      await readCommittedBook();
+      return meta;
+    } finally {
+      setBookWriteLocked(false);
+    }
+  });
+}
+
+async function setDailyGoal(bookId, goal) {
+  if (!Number.isInteger(goal) || goal < 0 || goal > 1000000) throw Error('每日目标必须是 0 到 1,000,000 之间的整数。');
+  return runBookMutation(bookId, book => api.invoke('write_book', {
+    book: { ...book, dailyWordGoal: goal }, expectedRev: book.rev ?? 0,
+  }));
 }
 function scheduleSave(delay) {
+  if (pendingBookRead()) return;
   dirty = true;
   markDirty();
   clearTimeout(saveTimer);
@@ -169,20 +275,36 @@ async function createBook() {
   }
 }
 
-async function openBook(id) {
+function openBook(id) {
+  return queueBookJob(async () => {
+    if (BOOK?.id === id && pendingBookRead()) return retryCommittedBookRead();
+    if (captureChapter()) scheduleSave();
+    setBookWriteLocked(true);
+    try {
+      if (pendingBookRead() || await saveBook()) await loadBook(id);
+    } finally { setBookWriteLocked(false); }
+  });
+}
+
+async function loadBook(id) {
+  const pending = committedBookReads.get(id);
+  let book;
   try {
-    BOOK = await api.invoke('read_book', { id });
+    book = await readBookSnapshot(id, pending?.rev);
   } catch (e) {
     toast('打开失败：' + e.message);
     return;
   }
+  rememberPendingSelection();
+  committedBookReads.delete(id);
+  bookSession++;
+  BOOK = book;
   if (!BOOK.chapters || !BOOK.chapters.length) {
     BOOK.chapters = [{ id: 'c' + Date.now(), vol: '卷一', title: '第一章', state: 'draft', content: '', words: 0 }];
   }
   S.chapter = 0;
-  S.entity = null;
-  S.navTab = 'chapters';
   closeEntity();
+  S.navTab = 'chapters';
   // 让 AI 工具知道该读写哪本书
   window.MW_CURRENT_BOOK_ID = BOOK.id;
   window.MW_EDITOR_TOOLS.clockBook(BOOK.id);
@@ -193,24 +315,38 @@ async function openBook(id) {
   $('#tb-file').textContent = '《' + BOOK.title + '》';
 
   syncNavTabs();
-  renderNav();
-  loadChapter(0);
+  loadChapter(BOOK.chapters.findIndex(ch => ch.id === pending?.chapterId));
   syncSaved('已保存');
+  refreshDailyGoal();
 }
 
-async function backToShelf() {
-  navMenu?.close();
-  if (!(await flushSave())) return;
+function backToShelf() {
+  return queueBookJob(async () => {
+    navMenu?.close();
+    if (captureChapter()) scheduleSave();
+    setBookWriteLocked(true);
+    try {
+      if (!pendingBookRead() && !(await saveBook())) return;
+      showShelf();
+    } finally { setBookWriteLocked(false); }
+  });
+}
+
+function showShelf() {
+  bookSession++;
+  rememberPendingSelection();
   setFocus(false);
+  clearNavDrag();
   closeEntity();
-  window.MW_CURRENT_BOOK_ID = null;
-  await window.MW_AI?.setBook(null);
-  window.MW_EDITOR_TOOLS.clockBook(null);
   BOOK = null;
+  window.MW_CURRENT_BOOK_ID = null;
+  window.MW_EDITOR_TOOLS.clockBook(null);
+  refreshDailyGoal(null);
   $('#studio').classList.remove('is-active');
   $('#shelf').classList.add('is-active');
   $('#tb-file').textContent = '书架';
-  refreshLibrary();
+  void window.MW_AI?.setBook(null).catch(e => toast('切换对话失败：' + e.message));
+  void refreshLibrary();
 }
 
 /* ============================================================
@@ -227,7 +363,6 @@ function bindChrome() {
   });
 
   $('#btn-home')?.addEventListener('click', backToShelf);
-  $('#btn-toggle-nav')?.addEventListener('click', () => toggleNav());
   $('#pill-catalog')?.addEventListener('click', () => toggleNav());
   $('#btn-new')?.addEventListener('click', createBook);
   $('#btn-import').onclick = () => window.MW_SETTINGS.open('data');
@@ -309,6 +444,7 @@ function navContextFor(row) {
   }
   if (row.hasAttribute('data-volume')) {
     const vol = row.dataset.volume;
+    const hasPublished = () => book.chapters.some(ch => volOf(ch) === vol && ch.state === 'published');
     return {icon:'volume', type:'分卷', title:vol, items:[
       action('addChapter','在卷末新建章节', () => {
         const i = book.chapters.findLastIndex(ch => volOf(ch) === vol);
@@ -316,11 +452,11 @@ function navContextFor(row) {
       }),
       action('edit','重命名分卷…', async () => {
         const name = await window.MW_NAV_CONTEXT.askName('重命名分卷', vol, n => n !== vol && taken(n));
-        if (!name || name === vol || book !== BOOK || taken(name)) return;
+        if (!name || name === vol || book !== BOOK || bookWriteLocked || hasPublished() || taken(name)) return;
         for (const ch of book.chapters) if (volOf(ch) === vol) ch.vol = name;
         if (!S.entity) $('#crumb-vol').textContent = volOf(currentChapter());
         renderNav(); scheduleSave(0);
-      }),
+      }, {reason:hasPublished() && '此卷有已发布章节，请先切换章节状态。'}),
     ]};
   }
   const kind = row.dataset.kind || 'chapter';
@@ -334,7 +470,7 @@ function navContextFor(row) {
       const old = item.title;
       const name = await window.MW_NAV_CONTEXT.askName('重命名章节', old,
         n => n !== old && list.some(ch => ch !== item && ch.title === n) && '已有同名章节，请使用不同名称。');
-      if (!name || name === old || book !== BOOK || !list.includes(item)) return;
+      if (!name || name === old || book !== BOOK || bookWriteLocked || item.state === 'published' || !list.includes(item)) return;
       // Role state records in this format link by title, not by chapter ID.
       if (list.filter(c => c.title === old).length === 1) {
         for (const role of book.roles || []) for (const s of role.states || []) if (s.ch === old) s.ch = name;
@@ -342,12 +478,13 @@ function navContextFor(row) {
       item.title = name;
       if (item === currentChapter()) {
         const heading = $('#doc h1'); if (heading) heading.textContent = name;
+        editorMarkup = $('#doc').innerHTML;
         if (!S.entity) $('#crumb-chapter').textContent = name;
       }
       refreshAfterNavChange(); scheduleSave(0);
-    }),
+    }, {reason:(item.state === 'published' || bookWriteLocked) && '章节当前只读。'}),
     action('addChapter','在此章后新建', () => addChapter({vol:volOf(item), at:list.indexOf(item)+1})),
-    action('history','查看版本历史', () => window.MW_EDITOR_TOOLS.history(book.id, item.id, item.title), {divider:true}),
+    action('history','查看版本历史', () => window.MW_EDITOR_TOOLS.history(book.id, item.id, item.title, item.state), {divider:true}),
   ] : [
     action('edit','编辑' + type, () => { openEntity(kind, list.indexOf(item)); $('#ent-name')?.focus(); }),
     ...(kind === 'role' ? [action('state','查看角色近况', () => openEntity(kind, list.indexOf(item), 'state'))] : []),
@@ -378,7 +515,7 @@ function refreshAfterNavChange() {
 async function deleteNavItem(book, kind, item) {
   const chapter = kind === 'chapter', type = REF_KIND[kind];
   const list = chapter ? book.chapters : entityList(kind);
-  const valid = () => book === BOOK && list.includes(item) && (!chapter || list.length > 1);
+  const valid = () => book === BOOK && !bookWriteLocked && list.includes(item) && (!chapter || list.length > 1);
   if (!valid()) return;
   const name = item.title || item.name || '未命名';
   const ok = await api.confirm({title:'删除' + type, message:'确定删除' + type + '「' + name + '」？此操作不可撤销。'});
@@ -391,6 +528,7 @@ async function deleteNavItem(book, kind, item) {
     if (activeChapter === item) {
       loadChapter(Math.min(index, list.length - 1));
     } else S.chapter = list.indexOf(activeChapter);
+    syncChapterNumber();
   } else if (activeEntity === item) {
     closeEntity(); loadChapter(S.chapter);
   } else if (S.entity?.kind === kind) S.entity.idx = list.indexOf(activeEntity);
@@ -403,6 +541,7 @@ function renderNav() {
   const box = $('#nav');
   if (!box || !BOOK) return;
 
+  clearNavDrag();
   if (S.navTab === 'roles') {
     box.innerHTML =
       (BOOK.roles || []).map((r, i) =>
@@ -433,8 +572,8 @@ function renderNav() {
     const chapters = BOOK.chapters || [];
     if (S.navMode === 'outline') {
       box.innerHTML = chapters.map((c, i) =>
-        '<button class="chap outline' + (i === S.chapter && !S.entity ? ' is-active' : '') + '" data-i="' + i + '" draggable="true">' +
-          navIcon('chapter') + '<span class="nm">' + esc(c.title) + '</span>' +
+        '<button class="chap outline' + (i === S.chapter && !S.entity ? ' is-active' : '') + '" data-i="' + i + '" data-chapter-id="' + esc(c.id) + '" draggable="true">' +
+          navIcon('chapter') + chapterNumberLabel(i) + '<span class="nm">' + esc(c.title) + '</span>' +
           '<span class="nav-excerpt">' + esc(outlineOf(c)) + '</span>' +
         '</button>'
       ).join('');
@@ -451,9 +590,9 @@ function renderNav() {
         }
         html +=
           '<button class="chap' + (i === S.chapter && !S.entity ? ' is-active' : '') + '" data-i="' + i +
-            '" draggable="true" title="' + esc(STATE_NAME[c.state] || '草稿') + ' · 可拖到输入框引用">' +
+            '" data-chapter-id="' + esc(c.id) + '" draggable="true" title="' + (STATE_NAME[c.state] || '草稿') + ' · 可在卷内排序或拖到输入框引用">' +
             '<span class="nav-ch-icon state-' + esc(c.state || 'draft') + '">' + navIcon('chapter') + '</span>' +
-            '<span class="nm">' + esc(c.title) + '</span>' +
+            chapterNumberLabel(i) + '<span class="nm">' + esc(c.title) + '</span>' +
             '<span class="wc">' + (c.words ? c.words.toLocaleString() : '—') + '</span>' +
           '</button>';
       });
@@ -495,7 +634,59 @@ function updateNavStats() {
 /* ============================================================
    编辑器
    ============================================================ */
-const STATE_NAME = { draft: '草稿', revise: '修订中', final: '已定稿' };
+const STATE_NAME = { draft: '草稿', revise: '修订中', final: '定稿', published: '发布' };
+const EDITABLE_STATES = new Set(['draft', 'final', 'published']);
+let editorMarkup = '';
+
+const chapterNumber = i => '第' + (i + 1) + '章';
+const chapterNumberLabel = i => '<span class="chapter-number">' + chapterNumber(i) + '</span>';
+
+function syncChapterNumber() {
+  const doc = $('#doc');
+  if (currentChapter()) doc.style.setProperty('--chapter-number', '"' + chapterNumber(S.chapter) + '"');
+  else doc.style.removeProperty('--chapter-number');
+}
+
+function canEditChapter() {
+  const ch = currentChapter();
+  return ch && !S.entity && !bookWriteLocked && ch.state !== 'published';
+}
+
+function syncChapterState() {
+  const ch = currentChapter();
+  const doc = $('#doc'), select = $('#chapter-state'), label = $('#foot-state-label');
+  if (doc) {
+    const editable = String(Boolean(canEditChapter()));
+    if (doc.contentEditable !== editable) doc.contentEditable = editable;
+  }
+  if (!select) {
+    const foot = $('#foot-state');
+    if (foot) foot.textContent = S.entity ? (S.entity.kind === 'role' ? '角色卡' : '设定卡') : (STATE_NAME[ch?.state] || '草稿');
+    return;
+  }
+  label.textContent = S.entity ? (S.entity.kind === 'role' ? '角色卡' : '设定卡') : '';
+  label.hidden = !S.entity;
+  select.hidden = Boolean(S.entity) || !ch;
+  select.disabled = !ch || Boolean(S.entity) || bookWriteLocked;
+  if (select.disabled && bookWriteLocked) select.setAttribute('aria-busy', 'true');
+  else select.removeAttribute('aria-busy');
+  const state = ch?.state || 'draft';
+  select.value = EDITABLE_STATES.has(state) ? state : '';
+}
+
+async function changeChapterState(state) {
+  const ch = currentChapter(), bookId = BOOK?.id;
+  syncChapterState(); // The control reflects the stored state until the write succeeds.
+  if (!bookId || !ch || S.entity || !EDITABLE_STATES.has(state) || ch.state === state) return;
+  try {
+    await runBookMutation(bookId, book => {
+      const chapter = book.chapters.find(c => c.id === ch.id);
+      if (!chapter) throw Error('章节已不存在。');
+      if (chapter.state === state) return { rev: book.rev ?? 0 };
+      return api.invoke('set_chapter_state', { id: bookId, chapterId: ch.id, state, expectedRev: book.rev ?? 0 });
+    });
+  } catch (e) { toast('修改章节状态失败：' + e.message); }
+}
 
 function currentChapter() {
   return BOOK?.chapters?.[S.chapter] || null;
@@ -503,22 +694,21 @@ function currentChapter() {
 
 function captureChapter() {
   const doc = $('#doc');
-  const ch = currentChapter();
-  if (!doc || !ch) return;
-  const h1 = doc.querySelector('h1');
-  if (h1) {
-    const title = h1.textContent.trim();
-    if (title && title !== ch.title) {
-      ch.title = title;
-      const label = $('#nav .chap[data-i="' + S.chapter + '"] .nm');
-      if (label) label.textContent = title;
-      if (!S.entity) $('#crumb-chapter').textContent = title;
-    }
+  if (!doc || !canEditChapter() || doc.innerHTML === editorMarkup) return false;
+  const ch = currentChapter(), h1 = doc.querySelector('h1');
+  const title = h1?.textContent;
+  if (title && title !== ch.title && title.trim()) {
+    ch.title = title.trim();
+    const label = $('#nav .chap[data-i="' + S.chapter + '"] .nm');
+    if (label) label.textContent = ch.title;
+    $('#crumb-chapter').textContent = ch.title;
   }
   const clone = doc.cloneNode(true);
   clone.querySelector('h1')?.remove();
   ch.content = clone.innerHTML.trim() === '<br>' ? '' : clone.innerHTML;
-  ch.words = textLen(clone.innerText);
+  ch.words = textLen(clone.textContent);
+  editorMarkup = doc.innerHTML;
+  return true;
 }
 
 function textLen(text) {
@@ -527,52 +717,71 @@ function textLen(text) {
 
 function switchChapter(i) {
   if (i === S.chapter && !S.entity) return;
-  captureChapter();
+  if (captureChapter()) scheduleSave();
   closeEntity();
   loadChapter(i);
 }
 
-function loadChapter(i) {
+function loadChapter(i, render = true) {
   if (!BOOK) return;
   S.chapter = Math.max(0, Math.min(i, BOOK.chapters.length - 1));
-  const ch = currentChapter();
-  if (!ch) return;
-
-  const doc = $('#doc');
-  if (doc) {
-    doc.innerHTML = '<h1>' + esc(ch.title) + '</h1>' + (ch.content || '<p><br></p>');
-  }
-  $('#crumb-vol').textContent = ch.vol || '卷一';
-  $('#crumb-chapter').textContent = ch.title;
-  const fs = $('#foot-state');
-  if (fs) fs.textContent = STATE_NAME[ch.state || 'draft'];
-
+  const ch = currentChapter(), doc = $('#doc');
+  doc.innerHTML = ch ? '<h1>' + esc(ch.title) + '</h1>' + (ch.content || '<p><br></p>') : '';
+  editorMarkup = doc.innerHTML;
+  syncChapterEditor();
   $('#ed-scroll').scrollTop = 0;
-  speed.lastChars = textLen(doc?.innerText);
+  speed.lastChars = textLen(doc.innerText);
   speed.events = [];
-  renderNav();
+  if (render) renderNav();
   updateCounts();
-  if (!dirty && !pendingSave) syncSaved('已保存');
+}
+
+function syncChapterEditor() {
+  const ch = currentChapter();
+  if (!S.entity) {
+    $('#crumb-vol').textContent = ch ? ch.vol || '卷一' : '';
+    $('#crumb-chapter').textContent = ch?.title || '';
+  }
+  syncChapterNumber();
+  syncChapterState();
+}
+
+function syncBookFromDisk(fresh) {
+  const previous = currentChapter();
+  const entityId = S.entity && entityItem(S.entity.kind, S.entity.idx)?.id;
+  BOOK = fresh;
+  $('#tb-file').textContent = '《' + BOOK.title + '》';
+  const scroll = $('#ed-scroll'), top = scroll.scrollTop;
+  const nextIndex = BOOK.chapters.findIndex(ch => ch.id === previous?.id);
+  if (S.entity) {
+    const idx = entityList(S.entity.kind).findIndex(x => x.id === entityId);
+    if (idx < 0) closeEntity();
+    else S.entity.idx = idx;
+  }
+  const next = BOOK.chapters[nextIndex];
+  if (next && next.title === previous.title && next.content === previous.content && $('#doc').innerHTML === editorMarkup) {
+    S.chapter = nextIndex;
+    syncChapterEditor();
+  } else {
+    loadChapter(nextIndex, false);
+    if (next) scroll.scrollTop = top;
+  }
+  if (S.entity) refreshAfterNavChange();
+  else { renderNav(); updateCounts(); }
+  refreshDailyGoal();
 }
 
 function updateCounts() {
-  const doc = $('#doc');
-  if (!doc) return;
-  const h1 = doc.querySelector('h1');
+  if (S.entity) return;
+  const doc = $('#doc'), ch = currentChapter();
   const clone = doc.cloneNode(true);
   clone.querySelector('h1')?.remove();
-  const n = textLen(clone.innerText);
-  const ch = currentChapter();
-  if (ch) ch.words = n;
-  const total = (BOOK?.chapters || []).reduce((a, c) => a + (c.words || 0), 0);
+  const n = ch?.state === 'published' ? ch.words ?? 0 : textLen(clone.textContent);
   const fc = $('#foot-chars');
   if (fc) fc.textContent = n.toLocaleString();
-  const w = $('#nav-words');
-  if (w) w.textContent = total.toLocaleString();
-  const row = $$('#nav .chap')[S.chapter];
-  const wc = row?.querySelector('.wc');
+  const wc = $('#nav .chap[data-i="' + S.chapter + '"] .wc');
   if (wc) wc.textContent = n ? n.toLocaleString() : '—';
-  void h1;
+  updateNavStats();
 }
 
 /* 编辑速度 */
@@ -607,20 +816,24 @@ function bindEditor() {
   const doc = $('#doc');
   if (!doc) return;
   doc.addEventListener('input', () => {
+    if (!canEditChapter()) return;
     window.MW_EDITOR_TOOLS.input();
     const n = textLen(doc.innerText);
     const delta = n - speed.lastChars;
     if (delta > 0) speed.events.push({ t: Date.now(), d: delta });
     speed.lastChars = n;
-    captureChapter();
-    updateCounts();
-    scheduleSave();
+    if (captureChapter()) {
+      updateCounts();
+      scheduleSave();
+    }
   });
+  $('#chapter-state')?.addEventListener('change', e => { void changeChapterState(e.target.value); });
+  $('#retry-book-read')?.addEventListener('click', () => { void retryBookRead(); });
 }
 
 /* 章节新增 / 重命名 */
 function addChapter({vol, at} = {}) {
-  if (!BOOK) return;
+  if (!BOOK || bookWriteLocked) return;
   if (!S.entity) captureChapter();
   closeEntity();
   const chapters = BOOK.chapters;
@@ -677,7 +890,7 @@ function toggleNav(force) {
   const collapsed =
     typeof force === 'boolean' ? force : !body.classList.contains('nav-off');
   body.classList.toggle('nav-off', collapsed);
-  $('#btn-toggle-nav')?.classList.toggle('is-off', collapsed);
+  if (collapsed) clearNavDrag();
   $('#pill-catalog')?.classList.toggle('is-off', collapsed);
   /* 展开导航占掉的宽度从 AI 面板里让出来 */
   applyAiWidth();
@@ -717,7 +930,7 @@ function renderChapBubble() {
     html +=
       '<button class="chap' + (i === S.chapter ? ' is-active' : '') + '" data-i="' + i + '">' +
         '<span class="dot ' + (c.state || 'draft') + '"></span>' +
-        '<span class="nm">' + esc(c.title) + '</span>' +
+        chapterNumberLabel(i) + '<span class="nm">' + esc(c.title) + '</span>' +
         '<span class="wc">' + (c.words ? c.words.toLocaleString() : '—') + '</span>' +
       '</button>';
   });
@@ -839,7 +1052,7 @@ function firstChar(name) {
 
 function openEntity(kind, idx, tab = 'info') {
   if (!entityItem(kind, idx)) return;
-  captureChapter();
+  if (captureChapter()) scheduleSave();
   S.entity = { kind, idx };
   S.entityTab = tab;
   S.addOpen = false;
@@ -870,8 +1083,7 @@ function renderEntity() {
 
   $('#crumb-vol').textContent = isRole ? '角色' : '设定';
   $('#crumb-chapter').textContent = item.name || '未命名';
-  const fs = $('#foot-state');
-  if (fs) fs.textContent = isRole ? '角色卡' : '设定卡';
+  syncChapterState();
 
   let meta = '';
   if (isRole) {
@@ -1134,7 +1346,7 @@ function updateEntityFoot() {
 }
 
 function addRole() {
-  if (!BOOK) return;
+  if (!BOOK || bookWriteLocked) return;
   BOOK.roles = BOOK.roles || [];
   BOOK.roles.push({
     id: 'r' + crypto.randomUUID(),
@@ -1152,7 +1364,7 @@ function addRole() {
 }
 
 function addLore() {
-  if (!BOOK) return;
+  if (!BOOK || bookWriteLocked) return;
   BOOK.lore = BOOK.lore || [];
   BOOK.lore.push({ id: 'l' + crypto.randomUUID(), name: '新设定', cat: LORE_CATS[0], desc: '' });
   scheduleSave(0);
@@ -1200,8 +1412,43 @@ function sendAi() {
 
 
 /* ============================================================
-   拖到输入框
+   目录排序 / 拖到输入框引用
    ============================================================ */
+let navDrag = null;
+let navDropHint = null;
+
+function showNavDropHint(target) {
+  if (target && navDropHint?.row === target.row && navDropHint.side === target.side) return;
+  navDropHint?.row.classList.remove(navDropHint.side);
+  navDropHint = target;
+  if (target) target.row.classList.add(target.side);
+}
+
+function clearNavDrag() {
+  showNavDropHint(null);
+  navDrag?.row.classList.remove('is-dragging');
+  navDrag = null;
+}
+
+function chapterDropTarget(e) {
+  if (!navDrag?.chapterId || navDrag.book !== BOOK || bookWriteLocked) return null;
+  const row = e.target.closest('.chap');
+  if (!row?.dataset.chapterId || row.dataset.chapterId === navDrag.chapterId) return null;
+  const chapters = BOOK.chapters;
+  const source = chapters.find(ch => ch.id === navDrag.chapterId);
+  const target = chapters.find(ch => ch.id === row.dataset.chapterId);
+  const vol = ch => ch.vol || '卷一';
+  if (!source || !target || vol(source) !== vol(target)) return null;
+  const volume = chapters.filter(ch => vol(ch) === vol(source));
+  const from = volume.indexOf(source);
+  const rect = row.getBoundingClientRect();
+  const after = e.clientY >= rect.top + rect.height / 2;
+  let to = volume.indexOf(target) + Number(after);
+  if (to > from) to--;
+  if (to === from) return null;
+  return { row, side: after ? 'drop-after' : 'drop-before', volume, from, to };
+}
+
 function bindDragToComposer() {
   const nav = $('#nav');
   const shell = $('#composer-shell');
@@ -1209,14 +1456,53 @@ function bindDragToComposer() {
 
   nav.addEventListener('dragstart', (e) => {
     const row = e.target.closest('.chap, .nav-row');
-    if (!row) return;
-    const ref = row.classList.contains('chap') ? bookRef('chapter', BOOK?.chapters[Number(row.dataset.i)])
+    if (!row || !e.dataTransfer) return;
+    clearNavDrag();
+    const chapterId = row.dataset.chapterId;
+    const ref = chapterId ? bookRef('chapter', BOOK?.chapters.find(ch => ch.id === chapterId))
       : bookRef(row.dataset.kind, entityItem(row.dataset.kind, Number(row.dataset.idx)));
+    if (!ref) return;
     setDragRef(e.dataTransfer, ref);
+    if (chapterId) e.dataTransfer.effectAllowed = 'copyMove';
+    navDrag = { book: BOOK, row, chapterId };
     row.classList.add('is-dragging');
   });
-  nav.addEventListener('dragend', (e) => {
-    e.target.closest('.chap, .nav-row')?.classList.remove('is-dragging');
+  document.addEventListener('dragend', () => {
+    clearNavDrag();
+    shell.classList.remove('is-drop');
+  });
+  // Do not let the browser paste the reference's text into another editor.
+  document.addEventListener('drop', e => {
+    if (navDrag && !nav.contains(e.target) && !shell.contains(e.target)) e.preventDefault();
+  }, true);
+  nav.addEventListener('dragover', e => {
+    const target = chapterDropTarget(e);
+    showNavDropHint(target);
+    if (!target) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+  });
+  nav.addEventListener('dragleave', e => {
+    if (!navDropHint?.row.contains(e.relatedTarget)) showNavDropHint(null);
+  });
+  nav.addEventListener('drop', e => {
+    const target = chapterDropTarget(e);
+    clearNavDrag();
+    if (!target) return;
+    e.preventDefault();
+    const {volume, from, to} = target;
+    const slots = volume.map(ch => BOOK.chapters.indexOf(ch));
+    const activeId = currentChapter()?.id;
+    volume.splice(to, 0, volume.splice(from, 1)[0]);
+    slots.forEach((index, i) => { BOOK.chapters[index] = volume[i]; });
+    S.chapter = BOOK.chapters.findIndex(ch => ch.id === activeId);
+    syncChapterNumber();
+    const scrollTop = nav.scrollTop;
+    renderNav();
+    nav.scrollTop = scrollTop;
+    const bubble = $('#chap-bubble');
+    if (bubble && !bubble.hidden) renderChapBubble();
+    scheduleSave(0);
   });
 
   shell.addEventListener('dragover', (e) => {
@@ -1230,6 +1516,7 @@ function bindDragToComposer() {
   shell.addEventListener('drop', (e) => {
     e.preventDefault();
     shell.classList.remove('is-drop');
+    clearNavDrag();
     const data = e.dataTransfer.getData(REF_MIME);
     let ref = { kind: 'text', label: e.dataTransfer.getData('text/plain') };
     if (data) {
@@ -1260,8 +1547,8 @@ function bindKeys() {
     if ((e.ctrlKey || e.metaKey) && k === 's') {
       e.preventDefault();
       if (inStudio) {
-        captureChapter();
-        flushSave(S.entity ? null : currentChapter()?.id).then(ok => { if (ok) toast('已保存'); });
+        if (captureChapter()) scheduleSave();
+        flushSave(canEditChapter() ? currentChapter().id : null).then(ok => { if (ok) toast('已保存'); });
       }
     }
     if ((e.ctrlKey || e.metaKey) && k === '\\') {
@@ -1283,7 +1570,10 @@ async function boot() {
   bindChrome();
   bindNavTabs();
   bindEditor();
-  $('#btn-chapter-history').onclick=()=>{if (!S.entity && currentChapter()) window.MW_EDITOR_TOOLS.history(BOOK.id,currentChapter().id,currentChapter().title);};
+  $('#btn-chapter-history').onclick = () => {
+    const ch = currentChapter();
+    if (!S.entity && ch) window.MW_EDITOR_TOOLS.history(BOOK.id, ch.id, ch.title, ch.state);
+  };
   bindStudioChrome();
   bindAiPanel();
   bindDragToComposer();
@@ -1312,40 +1602,45 @@ async function boot() {
 async function bootShell() {
   // 让其它模块能 toast、能拿到当前书与上下文
   window.MW_TOAST = (msg) => toast(msg);
-  window.MW_CURRENT_BOOK_ID = null;
-  window.MW_BOOK_SETTINGS_CONTEXT = () => BOOK ? { id: BOOK.id, title: BOOK.title } : null;
+  window.MW_CURRENT_BOOK_ID = BOOK?.id ?? null;
+  window.MW_BOOK_SETTINGS_CONTEXT = () => BOOK ? { id: BOOK.id, title: BOOK.title, dailyWordGoal: BOOK.dailyWordGoal ?? 0 } : null;
   window.MW_FLUSH_BOOK = flushSave;
-  window.MW_PREPARE_WRITE = async id => { if (id && id !== BOOK?.id) return true; while (dirty || pendingSave) { if (!(await flushSave())) return false; } return true; };
+  window.MW_RUN_BOOK_MUTATION = runBookMutation;
+  window.MW_SET_DAILY_GOAL = setDailyGoal;
+  window.MW_PREPARE_WRITE = async id => {
+    if (id && id !== BOOK?.id) return true;
+    if (captureChapter()) scheduleSave();
+    return flushSave();
+  };
   window.MW_REFRESH_LIBRARY = async () => {
     await refreshLibrary();
-    if (BOOK && !LIB.some(b => b.id === BOOK.id)) {
-      clearTimeout(saveTimer); dirty = false; BOOK = null;
-      await backToShelf();
-    }
+    const id = BOOK?.id, session = bookSession;
+    if (!id || LIB.some(b => b.id === id)) return;
+    await queueBookJob(() => {
+      if (session !== bookSession || LIB.some(b => b.id === id)) return;
+      clearTimeout(saveTimer);
+      dirty = false;
+      showShelf();
+      setBookWriteLocked(false);
+    });
   };
 
   // Per-turn pointers only. Content is read by the session's book-scoped tools.
   window.MW_AI_CONTEXT = () => BOOK ? { book: { id: BOOK.id }, chapter: { id: currentChapter()?.id } } : null;
 
   // AI 工具改了稿子之后重读，避免界面与磁盘打架
-  window.MW_RELOAD_BOOK = async () => {
-    const id = BOOK?.id;
+  window.MW_RELOAD_BOOK = () => {
+    const id = BOOK?.id, session = bookSession;
     if (!id) return;
-    const fresh = await api.invoke('read_book', { id }).catch(() => null);
-    if (!fresh || BOOK?.id !== id || (fresh.rev ?? 0) < (BOOK.rev ?? 0)) return;
-    if (dirty || pendingSave) { toast('作品已被 AI 修改，已保留你尚未保存的编辑。'); return; }
-    const chapterId = currentChapter()?.id;
-    const entityId = S.entity && entityItem(S.entity.kind, S.entity.idx)?.id;
-    BOOK = fresh;
-    $('#tb-file').textContent = '《' + BOOK.title + '》';
-    loadChapter(Math.max(0, BOOK.chapters.findIndex(c => c.id === chapterId)));
-    if (!BOOK.chapters.length) $('#doc').textContent = '';
-    if (S.entity) {
-      const list = S.entity.kind === 'role' ? BOOK.roles : BOOK.lore;
-      const idx = list.findIndex(x => x.id === entityId);
-      if (idx < 0) closeEntity(); else { S.entity.idx = idx; renderEntity(); }
-    }
-    renderNav(); updateNavStats(); syncSaved('已同步 AI 修改');
+    return queueBookJob(async () => {
+      if (session !== bookSession) return;
+      if (pendingBookRead()) return retryCommittedBookRead();
+      const fresh = await api.invoke('read_book', { id }).catch(() => null);
+      if (!fresh || fresh.id !== id || (fresh.rev ?? 0) < (BOOK?.rev ?? 0)) return;
+      if (dirty) { toast('作品已被 AI 修改，已保留你尚未保存的编辑。'); return; }
+      syncBookFromDisk(fresh);
+      syncSaved('已同步 AI 修改');
+    });
   };
 
   // 设置落盘后生效

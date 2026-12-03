@@ -8,7 +8,8 @@
 //! 存储布局（`<data>` 即 `--data-dir`）：
 //!   book-versions/<bookId>/<chapterId>/<version>.json
 //! 文件是信封，正文原样保存在 `chapter` 里：
-//!   { "version": 3, "savedAt": "2025-01-01T00:00:00Z", "chapter": { ...完整章节... } }
+//!   { "version": 3, "savedAt": "2025-01-01T00:00:00Z", "source": "human",
+//!     "bodySaved": true, "chapter": { ...完整章节... } }
 //!
 //! 与写书的契约（`plan` → `commit` → 写书 → `Pending::keep`）：
 //!   · 版本**先落盘，书后落盘**。任何一步失败都返回 `Err`，调用方**不能**再把这次写书当成功；
@@ -23,15 +24,39 @@
 //!     写版本不依赖 `rename`（Windows 上目标被占用时 rename 会失败），直接写占到的号。
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write as _};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::now_iso;
 
 /// 单页最多返回多少条，挡住 `pageSize=100000` 这种请求。
 const MAX_PAGE_SIZE: i64 = 200;
+
+#[derive(Clone, Copy)]
+pub enum Source {
+    Human,
+    Agent,
+    Restore(u64),
+    Baseline,
+}
+
+impl Source {
+    pub fn from_write_args(args: &Value) -> Self {
+        // restore 和 baseline 只由专用的核心路径生成。
+        if args["source"] == "agent" { Self::Agent } else { Self::Human }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Agent => "agent",
+            Self::Restore(_) => "restore",
+            Self::Baseline => "baseline",
+        }
+    }
+}
 
 /// 所有章节版本的根目录。
 pub fn root(data: &Path) -> PathBuf {
@@ -45,6 +70,7 @@ fn safe_segment(seg: &str) -> bool {
         && seg != ".."
         && !seg.contains('/')
         && !seg.contains('\\')
+        && !seg.contains(':')
         && !seg.contains('\0')
         && !seg.chars().any(|c| c.is_control())
 }
@@ -88,30 +114,42 @@ fn read_envelope(dir: &Path, version: u64) -> Result<Value, String> {
 }
 
 /// 落一份版本，返回抢到的版本号与文件路径（路径给回滚用）。
-fn save(dir: &Path, chapter: &Value) -> Result<(u64, PathBuf), String> {
+fn save(dir: &Path, chapter: &Value, source: Source, saved_at: &str, body_saved: bool) -> Result<(u64, PathBuf), String> {
     fs::create_dir_all(dir).map_err(|e| format!("建章节版本目录失败: {e}"))?;
-    let mut version = existing(dir).last().copied().unwrap_or(0) + 1;
-    let saved_at = now_iso();
+    let next = |v: u64| v.checked_add(1).ok_or("章节版本号超出上限");
+    let mut version = next(existing(dir).last().copied().unwrap_or(0))?;
     let mut clashes = 0u32;
     loop {
         let path = version_path(dir, version);
         // create_new 是跨进程的原子占位：抢到号才写，抢不到就试下一个号。
         match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                let envelope = json!({
+            Ok(file) => {
+                let mut header = json!({
                     "version": version,
                     "savedAt": saved_at,
-                    "chapter": chapter,
+                    "source": source.label(),
+                    "bodySaved": body_saved,
                 });
-                let text = serde_json::to_string_pretty(&envelope)
-                    .map_err(|e| format!("序列化章节版本失败: {e}"))?;
-                file.write_all(text.as_bytes())
-                    .and_then(|_| file.flush())
-                    .map_err(|e| {
-                        // 写坏的半截版本没有意义，删掉，免得列表里出现假条目
-                        let _ = fs::remove_file(&path);
-                        format!("写章节版本失败 {}: {e}", path.display())
-                    })?;
+                if let Source::Restore(version) = source {
+                    header["restoredFrom"] = json!(version);
+                }
+                // 将元信息放在一个有界的首行；批量查询无需载入所有历史正文。
+                // 同时保持单个合法 JSON 信封，现有读取及 ZIP 不需变更。
+                let header = header.to_string();
+                let prefix = header.strip_suffix('}').expect("header is an object");
+                let mut file = BufWriter::new(file);
+                let result = (|| -> std::io::Result<()> {
+                    writeln!(file, "{prefix},")?;
+                    write!(file, "  \"chapter\": ")?;
+                    serde_json::to_writer_pretty(&mut file, chapter)?;
+                    write!(file, "\n}}")?;
+                    file.flush()
+                })();
+                drop(file);
+                if let Err(e) = result {
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("写章节版本失败 {}: {e}", path.display()));
+                }
                 return Ok((version, path));
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -119,7 +157,7 @@ fn save(dir: &Path, chapter: &Value) -> Result<(u64, PathBuf), String> {
                 if clashes > 10_000 {
                     return Err(format!("分配章节版本号失败（{}）", dir.display()));
                 }
-                version += 1;
+                version = next(version)?;
             }
             Err(e) => return Err(format!("创建章节版本失败 {}: {e}", path.display())),
         }
@@ -160,6 +198,8 @@ pub fn list(
             "savedAt": env["savedAt"].clone(),
             "words": ch["words"].as_i64().unwrap_or(0),
             "title": ch["title"].clone(),
+            "source": env["source"].clone(),
+            "restoredFrom": env["restoredFrom"].clone(),
         }));
     }
     Ok(json!({ "items": items, "total": total }))
@@ -175,49 +215,123 @@ pub fn read(data: &Path, book_id: &str, chapter_id: &str, version: u64) -> Resul
     }
 }
 
+fn utc_seconds(value: &str) -> bool {
+    let [y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1, b'T', h0, h1, b':', i0, i1, b':', s0, s1, b'Z'] = value.as_bytes() else {
+        return false;
+    };
+    let bytes = [y0, y1, y2, y3, m0, m1, d0, d1, h0, h1, i0, i1, s0, s1];
+    if !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let two = |a: &u8, b: &u8| i32::from(*a - b'0') * 10 + i32::from(*b - b'0');
+    let year = two(y0, y1) * 100 + two(y2, y3);
+    let month = two(m0, m1);
+    let day = two(d0, d1);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&day) && two(h0, h1) < 24 && two(i0, i1) < 60 && two(s0, s1) < 60
+}
+
+fn version_header(dir: &Path, version: u64) -> Option<Value> {
+    let file = File::open(version_path(dir, version)).ok()?;
+    let mut line = String::new();
+    BufReader::with_capacity(1024, file).take(1024).read_line(&mut line).ok()?;
+    if let Some(prefix) = line.trim_end().strip_suffix(',') {
+        if let Ok(header) = serde_json::from_str::<Value>(&format!("{prefix}}}")) {
+            if header.get("bodySaved").is_some() && header.get("savedAt").is_some() {
+                return Some(header);
+            }
+        }
+    }
+    // 兼容普通 JSON 排版，也不把大正文塞进无界首行缓冲区。
+    read_envelope(dir, version).ok()
+}
+
+/// 版本号决定读哪两份正文，时间戳只用于判断是否落在请求区间。
+/// 不依赖文件 mtime、相邻版本是否同秒或系统时钟是否单调。
+pub fn daily_pairs(data: &Path, book_id: &str, book: &Value, from: &str, to: &str) -> Result<Vec<Value>, String> {
+    if !utc_seconds(from) || !utc_seconds(to) || from >= to {
+        return Err("from / to 必须为递增的 UTC 秒级 ISO8601 时间（YYYY-MM-DDTHH:mm:ssZ）".into());
+    }
+    let mut pairs = vec![];
+    let mut seen = HashSet::new();
+    for chapter in book["chapters"].as_array().into_iter().flatten() {
+        let Some(id) = chapter["id"].as_str().filter(|id| safe_segment(id)) else { continue };
+        if !seen.insert(id) {
+            continue;
+        }
+        let dir = chapter_dir(data, book_id, id)?;
+        let versions = existing(&dir);
+        if versions.len() < 2 {
+            continue;
+        }
+        let mut in_day = versions.into_iter().filter(|&version| {
+            version_header(&dir, version).is_some_and(|header| {
+                // 老信封没有足够数据区分补录、正文保存和属性写入，一律不参与。
+                header["bodySaved"] == true
+                    && matches!(header["source"].as_str(), Some("human" | "agent" | "restore"))
+                    && header["savedAt"].as_str().is_some_and(|at| utc_seconds(at) && from <= at && at < to)
+            })
+        });
+        let Some(first) = in_day.next() else { continue };
+        let Some(last) = in_day.next_back() else { continue };
+        let (Ok(before), Ok(after)) = (read(data, book_id, id, first), read(data, book_id, id, last)) else { continue };
+        if let (Some(before), Some(after)) = (before["content"].as_str(), after["content"].as_str()) {
+            if before != after {
+                pairs.push(json!({"chapterId": id, "before": before, "after": after}));
+            }
+        }
+    }
+    Ok(pairs)
+}
+
 /// 这一章要落什么：新正文，加上「老库第一次改动」时要先补的原稿。
 pub struct Target {
     pub id: String,
     pub chapter: Value,
     pub previous: Option<Value>,
+    body_saved: bool,
 }
 
 /// 纯计算：从「盘上的书」和「要写的书」得出这次该给哪些章节留版本。不做任何 IO。
 ///
 /// 脏章节 id（含分隔符等）直接跳过：书本身还要写成功，不能因为一个坏 id 整次保存失败。
 pub fn plan(previous: Option<&Value>, next: &Value, explicit: Option<&str>) -> Vec<Target> {
-    let explicit = explicit.map(str::trim).filter(|s| !s.is_empty());
 
-    let mut prev_map: HashMap<String, Value> = HashMap::new();
-    if let Some(prev) = previous {
-        if let Some(list) = prev["chapters"].as_array() {
-            for c in list {
-                if let Some(id) = c["id"].as_str() {
-                    prev_map.entry(id.to_string()).or_insert_with(|| c.clone());
-                }
+    let mut prev_map = HashMap::new();
+    if let Some(list) = previous.and_then(|book| book["chapters"].as_array()) {
+        for c in list {
+            if let Some(id) = c["id"].as_str() {
+                prev_map.entry(id).or_insert(c);
             }
         }
     }
 
     let mut out: Vec<Target> = vec![];
-    for chapter in next["chapters"].as_array().cloned().unwrap_or_default() {
+    for chapter in next["chapters"].as_array().into_iter().flatten() {
         let id = match chapter["id"].as_str() {
             Some(id) if safe_segment(id) => id.to_string(),
             _ => continue,
         };
-        let prev = prev_map.get(&id).cloned();
-        // serde_json 的 Map 按 key 排序，键序不影响相等判断
-        let changed = match &prev {
-            None => true,
-            Some(p) => *p != chapter,
-        };
-        if !changed && explicit != Some(id.as_str()) {
+        let prev = prev_map.get(id.as_str()).copied();
+        let explicit_save = explicit == Some(id.as_str());
+        if prev == Some(chapter) && !explicit_save {
             continue;
         }
+        let body_saved = explicit_save || match prev {
+            Some(p) => p["content"] != chapter["content"],
+            None => chapter["content"].as_str().is_some_and(|content| !content.is_empty()),
+        };
         out.push(Target {
             id,
-            chapter,
-            previous: prev,
+            chapter: chapter.clone(),
+            previous: prev.cloned(),
+            body_saved,
         });
     }
     out
@@ -261,6 +375,8 @@ pub fn commit(
     data: &Path,
     book_id: &str,
     targets: &[Target],
+    source: Source,
+    saved_at: Option<&str>,
 ) -> Result<(Vec<(String, u64)>, Pending), String> {
     if !safe_segment(book_id) {
         return Err(format!("非法的书籍 id：{book_id}"));
@@ -268,6 +384,11 @@ pub fn commit(
     let mut pending = Pending::new();
     let mut saved: Vec<(String, u64)> = vec![];
 
+    let now;
+    let saved_at = match saved_at {
+        Some(ts) => ts,
+        None => { now = now_iso(); &now },
+    };
     for t in targets {
         let dir = chapter_dir(data, book_id, &t.id)?;
 
@@ -277,13 +398,13 @@ pub fn commit(
         if existing(&dir).is_empty() {
             if let Some(p) = &t.previous {
                 if *p != t.chapter {
-                    let (_v, path) = save(&dir, p)?;
+                    let (_v, path) = save(&dir, p, Source::Baseline, saved_at, false)?;
                     pending.files.push(path);
                 }
             }
         }
 
-        let (version, path) = save(&dir, &t.chapter)?;
+        let (version, path) = save(&dir, &t.chapter, source, saved_at, t.body_saved)?;
         pending.files.push(path);
         saved.push((t.id.clone(), version));
     }
@@ -336,7 +457,7 @@ mod tests {
         explicit: Option<&str>,
     ) -> Vec<(String, u64)> {
         let targets = plan(previous, next, explicit);
-        let (saved, pending) = commit(data, "b1", &targets).expect("落版本");
+        let (saved, pending) = commit(data, "b1", &targets, Source::Human, None).expect("落版本");
         pending.keep();
         saved
     }
@@ -514,7 +635,7 @@ mod tests {
 
         // 脏 bookId 连提交都不许
         let targets = plan(None, &book(vec![chapter("c1", "<p>x</p>", 1)]), None);
-        assert!(commit(&data, "../escape", &targets).is_err());
+        assert!(commit(&data, "../escape", &targets, Source::Human, None).is_err());
         assert!(!data.parent().unwrap().join("escape").exists());
         let _ = fs::remove_dir_all(&data);
     }
@@ -563,7 +684,7 @@ mod tests {
             fs::write(dir.join(name), "{}").unwrap();
         }
         assert_eq!(existing(&dir), vec![1, 3]);
-        assert_eq!(save(&dir, &chapter("c1", "<p>x</p>", 1)).unwrap().0, 4);
+        assert_eq!(save(&dir, &chapter("c1", "<p>x</p>", 1), Source::Human, &now_iso(), true).unwrap().0, 4);
         let _ = fs::remove_dir_all(&data);
     }
 
@@ -574,7 +695,7 @@ mod tests {
         let prev = book(vec![chapter("c1", "<p>原稿</p>", 2)]);
         let next = book(vec![chapter("c1", "<p>新稿</p>", 2)]);
         let targets = plan(Some(&prev), &next, None);
-        let (saved, pending) = commit(&data, "b1", &targets).unwrap();
+        let (saved, pending) = commit(&data, "b1", &targets, Source::Human, None).unwrap();
         assert_eq!(saved, vec![("c1".to_string(), 2)]);
         assert_eq!(existing(&chapter_dir(&data, "b1", "c1").unwrap()).len(), 2);
 
@@ -596,7 +717,7 @@ mod tests {
 
         let v2 = book(vec![chapter("c1", "<p>二</p>", 1)]);
         let targets = plan(Some(&v1), &v2, None);
-        let (_saved, pending) = commit(&data, "b1", &targets).unwrap();
+        let (_saved, pending) = commit(&data, "b1", &targets, Source::Human, None).unwrap();
         assert_eq!(existing(&chapter_dir(&data, "b1", "c1").unwrap()), vec![1, 2]);
 
         drop(pending);

@@ -43,7 +43,7 @@ contextBridge.exposeInMainWorld('miaowa', {
     createSession: (payload) => ipcRenderer.invoke('ai:session:create', payload || {}),
     deleteSession: (sessionId) => ipcRenderer.invoke('ai:session:delete', { sessionId }),
     history: (sessionId) => ipcRenderer.invoke('ai:session:history', { sessionId }),
-    list: (bookId) => ipcRenderer.invoke('ai:session:list', { bookId }),
+    list: (bookId, options) => ipcRenderer.invoke('ai:session:list', options ? { bookId, cursor: options.cursor ?? null } : { bookId }),
     restore: (sessionId, bookId) => ipcRenderer.invoke('ai:session:restore', { sessionId, bookId }),
     update: (sessionId, bookId, patch) => ipcRenderer.invoke('ai:session:update',{sessionId,bookId,patch}),
     forget: (sessionId, bookId) => ipcRenderer.invoke('ai:session:forget', { sessionId, bookId }),
