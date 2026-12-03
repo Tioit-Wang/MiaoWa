@@ -1,0 +1,1072 @@
+﻿<!doctype html>
+<html lang="zh-CN" data-theme="paper">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>妙蛙写作 · 新功能交互审核</title>
+<!-- 审核用静态原型：外框与组件样式对齐 src/renderer/styles.css（真实书稿、模型与落盘逻辑未接入）。AI 输出均为离线样例。 -->
+<style>
+:root{
+  --bg:#FFFFFF; --bg-soft:#FAFAFB; --bg-sunken:#F4F5F6;
+  --line:#ECEDEF; --line-2:#DFE1E4;
+  --ink:#17181A; --ink-2:#565C64; --ink-3:#8A9099; --ink-4:#B4B9C0;
+  --accent:#C4472E; --accent-soft:#FBF1EE; --accent-line:#F0D3CB;
+  --green:#2E9E6B; --amber:#C08A2E;
+  --serif:"Source Han Serif SC","Noto Serif SC","Songti SC","STSong","SimSun",serif;
+  --sans:"PingFang SC","HarmonyOS Sans SC","Microsoft YaHei UI","Segoe UI",system-ui,sans-serif;
+  --nav-w:230px; --ai-w:384px; --titlebar-h:38px;
+  --doc-font-size:17px; --doc-line-height:1.9;
+  --add-ink:#226b49; --add-bg:color-mix(in srgb,var(--add-ink) 12%,var(--bg)); --add-line:color-mix(in srgb,var(--add-ink) 30%,var(--bg));
+  --del-ink:#963b2c; --del-bg:color-mix(in srgb,var(--del-ink) 13%,var(--bg));
+  color-scheme:light;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;min-width:1120px;background:var(--bg);color:var(--ink);font:13.5px/1.5 var(--sans);overflow:hidden;-webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;padding:0}
+input,textarea,select{font:inherit;color:inherit}
+svg{display:block}
+::selection{background:var(--accent-line)}
+[hidden]{display:none!important}
+*::-webkit-scrollbar{width:10px;height:10px}
+*::-webkit-scrollbar-thumb{background:var(--line-2);border-radius:10px;border:3px solid transparent;background-clip:content-box}
+*::-webkit-scrollbar-thumb:hover{background:var(--ink-4);background-clip:content-box}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+/* ---------- 外壳 ---------- */
+.app{display:flex;flex-direction:column;height:100vh}
+.titlebar{position:relative;z-index:50;flex:0 0 var(--titlebar-h);height:var(--titlebar-h);display:flex;align-items:center;padding-left:10px;background:var(--bg);border-bottom:1px solid var(--line)}
+.tb-group{display:flex;align-items:center;gap:2px}
+.tb-btn{width:30px;height:26px;display:grid;place-items:center;color:var(--ink-2);border-radius:6px;transition:background .15s,color .15s}
+.tb-btn:hover{background:var(--bg-sunken);color:var(--ink)}
+.tb-sep{width:1px;height:14px;background:var(--line-2);margin:0 8px}
+.tb-brand{font-family:var(--serif);font-size:12.5px;letter-spacing:.2em;color:var(--ink-2);margin-left:4px}
+.tb-file{font-size:11.5px;color:var(--ink-4);margin-left:10px;letter-spacing:.04em}
+.win-group{margin-left:auto;display:flex}
+.win-btn{width:46px;height:var(--titlebar-h);display:grid;place-items:center;color:var(--ink-2)}
+.win-btn:hover{background:var(--bg-sunken)}
+.win-btn.close:hover{background:#E81123;color:#fff}
+.workspace{position:relative;flex:1;min-height:0}
+.studio{position:absolute;inset:0}
+.studio-grid{display:grid;height:100%;grid-template-columns:var(--nav-w) minmax(0,1fr) var(--ai-w);transition:grid-template-columns .36s cubic-bezier(.22,.61,.36,1)}
+body.ai-off{--ai-w:0px}
+.col{min-width:0;overflow:hidden;display:flex;flex-direction:column;background:var(--bg)}
+.col-nav{border-right:1px solid var(--line);background:var(--bg-soft)}
+.col-ai{border-left:1px solid var(--line);background:var(--bg-soft);container-type:inline-size;container-name:brain}
+body.ai-off .col-ai{opacity:0;pointer-events:none}
+
+/* ---------- 目录 ---------- */
+.nav-head{display:flex;align-items:center;gap:8px;padding:16px 14px 10px;flex:0 0 auto}
+.nav-title{font-size:12px;letter-spacing:.06em;color:var(--ink-3);font-weight:500}
+.nav-tools{margin-left:auto;display:flex;gap:2px}
+.nav-tools button{width:24px;height:24px;display:grid;place-items:center;border-radius:5px;color:var(--ink-3)}
+.nav-tools button:hover{background:var(--bg-sunken);color:var(--ink)}
+.nav-tools button[aria-pressed=true]{background:var(--bg);color:var(--ink);box-shadow:0 1px 2px rgba(23,24,26,.08)}
+.nav-sub{display:flex;gap:12px;padding:0 16px 8px;font-size:10.5px;color:var(--ink-4)}
+.nav-sub b{font-weight:500;color:var(--ink-3);font-variant-numeric:tabular-nums}
+.nav-scroll{flex:1;min-height:0;overflow-y:auto;padding:0 8px 10px}
+.vol{display:flex;align-items:center;gap:6px;padding:10px 8px 6px;font-size:11px;letter-spacing:.06em;color:var(--ink-4);width:100%;text-align:left}
+.vol .line{flex:1;height:1px;background:var(--line)}
+.vol .n{font-size:10px;color:var(--ink-4)}
+.chap{position:relative;display:flex;align-items:center;gap:8px;width:100%;padding:7px 9px;border-radius:6px;text-align:left;font-size:12.5px;color:var(--ink-2);transition:background .14s,color .14s}
+.chap:hover{background:rgba(23,24,26,.045);color:var(--ink)}
+.chap .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chap .wc{font-size:10.5px;color:var(--ink-4);font-variant-numeric:tabular-nums}
+.chap.is-active{background:var(--bg);color:var(--ink);box-shadow:0 1px 2px rgba(23,24,26,.07),0 0 0 1px var(--line)}
+.chap.is-active::before{content:"";position:absolute;left:0;top:7px;bottom:7px;width:2px;background:var(--accent);border-radius:2px}
+.chap.is-active .wc{color:var(--accent)}
+.chap .ico{color:var(--ink-4)}
+
+/* ---------- 正文区 ---------- */
+.col-main{position:relative;background:var(--bg)}
+.ed-head{position:absolute;top:12px;left:0;right:0;z-index:20;display:flex;align-items:center;gap:10px;padding:0 22px;pointer-events:none}
+.pill{pointer-events:auto;display:inline-flex;align-items:center;height:32px;padding:0 6px 0 4px;background:color-mix(in srgb,var(--bg) 86%,transparent);backdrop-filter:saturate(180%) blur(16px);border:1px solid var(--line);border-radius:999px;box-shadow:0 4px 16px -8px rgba(23,24,26,.28),0 1px 1px rgba(23,24,26,.03)}
+.pill-btn{height:24px;padding:0 8px;border-radius:999px;display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--ink-3)}
+.pill-btn:hover{background:var(--bg-sunken);color:var(--ink)}
+.pill-btn.is-on{background:var(--ink);color:var(--bg)}
+.pill-btn.is-on:hover{background:var(--ink-2);color:var(--bg)}
+.pill-sep{width:1px;height:13px;background:var(--line-2);margin:0 3px}
+.crumb-pill{display:inline-flex;align-items:center;gap:7px;padding:0 4px 0 8px}
+.crumb-pill .vol-txt{font-size:11.5px;color:var(--ink-3)}
+.crumb-pill .sep-i{color:var(--ink-4);font-size:10px}
+.crumb-pill .chapter{font-size:12.5px;color:var(--ink);max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ed-head .right{margin-left:auto;display:flex;gap:8px;pointer-events:auto}
+.ed-scroll{flex:1;overflow-y:auto;padding:0 36px}
+.doc{max-width:716px;margin:0 auto;padding:96px 0 40vh;font-family:var(--serif);font-size:var(--doc-font-size);line-height:var(--doc-line-height);color:var(--ink);letter-spacing:.012em;outline:none}
+.doc h1{font-size:23px;font-weight:400;letter-spacing:.04em;margin:0 0 10px}
+.doc .meta{font-family:var(--sans);font-size:11.5px;color:var(--ink-4);letter-spacing:.04em;margin-bottom:34px}
+.doc p{margin:0 0 1.02em;text-indent:2em;text-wrap:pretty;transition:opacity .18s}
+.doc-body{position:relative}
+.doc-body.is-working > p{opacity:.34}
+::highlight(wb-rules){background:color-mix(in srgb,var(--amber) 20%,var(--bg));color:var(--ink)}
+::highlight(wb-sel){background:var(--accent-line);color:var(--ink)}
+.ed-foot{flex:0 0 auto;height:34px;display:flex;align-items:center;gap:14px;padding:0 22px;border-top:1px solid var(--line);font-size:11.5px;color:var(--ink-3);background:var(--bg)}
+.ed-foot .item{display:flex;align-items:center;gap:5px}
+.ed-foot .divider{width:1px;height:11px;background:var(--line-2)}
+.ed-foot b{font-weight:500;color:var(--ink-2);font-variant-numeric:tabular-nums}
+.ed-foot .right{margin-left:auto;display:flex;align-items:center;gap:13px}
+#chapter-state{font:inherit;color:inherit;border:1px solid var(--line);border-radius:4px;padding:1px 4px;background:var(--bg);cursor:pointer}
+.save-dot{width:5px;height:5px;border-radius:50%;background:var(--green)}
+#undo{color:var(--accent);font-size:11.5px}
+#undo:hover{text-decoration:underline}
+
+/* ---------- 划词要求卡（贴在选区旁） ---------- */
+.ask{position:fixed;z-index:60;width:min(392px,calc(100vw - 24px));background:var(--bg);border-radius:16px;box-shadow:0 3px 7.5px rgba(0,0,0,.04),0 0 24px rgba(0,0,0,.09),0 0 0 1px rgba(26,28,31,.08);padding:9px 10px 8px}
+.ask-head{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--ink-3);padding:1px 2px 5px}
+.ask-head .pill-tag{font-size:10px;color:var(--ink-3);border:1px solid var(--line);border-radius:999px;padding:0 6px;line-height:15px}
+.ask-quote{font-family:var(--serif);font-size:12.5px;line-height:1.7;color:var(--ink-2);background:var(--bg-soft);border-left:2px solid var(--accent-line);border-radius:0 6px 6px 0;padding:4px 8px;margin:0 0 5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-indent:0}
+.ask-input{width:100%;height:44px;max-height:44px;border:0;outline:none;background:transparent;resize:none;font:13px/1.65 var(--sans);color:var(--ink);display:block}
+.ask-input::placeholder{color:var(--ink-4)}
+.chips{display:flex;flex-wrap:wrap;gap:4px;padding:2px 0 4px}
+.chip{height:24px;padding:0 8px;border-radius:999px;font-size:11.5px;color:var(--ink-2);background:var(--bg-sunken);display:inline-flex;align-items:center;gap:4px}
+.chip:hover{background:var(--line);color:var(--ink)}
+.chip.is-on{background:var(--accent-soft);color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent-line)}
+.ask-bar{display:flex;align-items:center;gap:2px;padding:2px 0 0}
+.chip-btn{height:26px;padding:0 7px;display:inline-flex;align-items:center;gap:4px;border-radius:7px;font-size:11.5px;color:var(--ink-2);white-space:nowrap}
+.chip-btn:hover{background:var(--bg-sunken);color:var(--ink)}
+.chip-btn.is-off{color:var(--ink-4)}
+.send-btn{width:26px;height:26px;flex:none;display:grid;place-items:center;border-radius:50%;background:var(--ink);color:var(--bg);margin-left:auto}
+.send-btn:hover{background:var(--ink-2)}
+.send-btn:disabled{background:rgba(26,28,31,.18);cursor:default}
+.ask-note{font-size:10.5px;color:var(--ink-4);padding:3px 2px 0;display:flex;align-items:center;gap:6px}
+.pop{position:absolute;bottom:calc(100% + 6px);z-index:5;min-width:180px;padding:5px;background:var(--bg);border:1px solid var(--line);border-radius:12px;box-shadow:0 16px 40px -16px rgba(26,28,31,.45),0 2px 6px rgba(26,28,31,.06)}
+.pop[hidden]{display:none}
+.pop .menu-label{font-size:10px;letter-spacing:.08em;color:var(--ink-4);padding:5px 8px 3px}
+.menu-item{display:flex;align-items:center;gap:8px;width:100%;height:30px;padding:0 8px;border-radius:7px;font-size:12px;color:var(--ink-2);text-align:left}
+.menu-item:hover{background:var(--bg-sunken);color:var(--ink)}
+.menu-item .check{margin-left:auto;color:var(--accent)}
+
+/* ---------- 候选卡：紧接选区所在段落之后 ---------- */
+.cand{margin:2px 0 1.2em;text-indent:0;font-family:var(--sans);border-radius:12px;background:var(--bg);box-shadow:0 8px 26px -14px rgba(23,24,26,.4),0 0 0 1px var(--line);padding:11px 13px 10px;font-size:12.5px;line-height:1.7;animation:cand-in .22s ease-out}
+@keyframes cand-in{from{opacity:0;transform:translateY(-3px)}to{opacity:1;transform:none}}
+.cand-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;color:var(--ink-3);font-size:11px}
+.cand-head .who{color:var(--accent);font-weight:500}
+.cand-head .state{margin-left:auto}
+.cand-head .state.is-streaming{color:var(--accent)}
+.cand-body{font-family:var(--serif);font-size:var(--doc-font-size);line-height:var(--doc-line-height);color:var(--ink);margin:6px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;text-indent:0}
+.cand-body .same{color:var(--ink-2)}
+.cand-body .chg{background:var(--accent-soft);box-shadow:inset 0 -1px 0 var(--accent-line);color:var(--ink);box-decoration-break:clone;-webkit-box-decoration-break:clone}
+.cand-body .rulehit{background:color-mix(in srgb,var(--amber) 20%,var(--bg));box-decoration-break:clone;-webkit-box-decoration-break:clone}
+.cand-body.is-streaming .chg,.cand-body.is-streaming .rulehit{background:none;box-shadow:none}
+.caret{display:inline-block;width:1px;height:1.05em;vertical-align:-.16em;background:var(--accent);animation:blink .9s steps(1) infinite}
+@keyframes blink{50%{opacity:.2}}
+@media (prefers-reduced-motion:reduce){.caret{animation:none}.cand{animation:none}}
+.cand-meta{color:var(--ink-4);font-size:11px;margin-top:5px}
+.cand-act{display:flex;align-items:center;gap:6px;margin-top:9px;padding-top:8px;border-top:1px solid var(--line)}
+.btn-sm{height:26px;padding:0 10px;border-radius:7px;font-size:11.5px;color:var(--ink-2);border:1px solid var(--line);background:var(--bg);display:inline-flex;align-items:center;gap:4px}
+.btn-sm:hover{border-color:var(--line-2);color:var(--ink)}
+.btn-sm.primary{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.btn-sm.primary:hover{background:var(--ink-2)}
+.btn-sm.ghost{border-color:transparent;color:var(--ink-3)}
+.btn-sm.ghost:hover{color:var(--ink);background:var(--bg-sunken)}
+.btn-sm:disabled{opacity:.5;cursor:default}
+.cand-act .spacer{margin-left:auto}
+
+/* ---------- 右侧 AI 栏 ---------- */
+.ai-head{flex:0 0 auto;display:flex;align-items:center;gap:8px;padding:14px 14px 10px}
+.ai-head .t{font-size:12px;letter-spacing:.06em;color:var(--ink-3);font-weight:500}
+.ai-head .sp{margin-left:auto;font-size:11px;color:var(--ink-4)}
+.ai-head .collapse{width:24px;height:24px;display:grid;place-items:center;border-radius:5px;color:var(--ink-3)}
+.ai-head .collapse:hover{background:var(--bg-sunken);color:var(--ink)}
+.ai-tabs{display:flex;align-items:center;gap:4px;padding:6px 10px;border-bottom:1px solid var(--line);flex:none}
+.seg{display:flex;gap:2px;background:var(--bg-sunken);border-radius:7px;padding:2px}
+.seg button{height:22px;padding:0 9px;border-radius:5px;font-size:11.5px;color:var(--ink-3)}
+.seg button[aria-selected=true]{background:var(--bg);color:var(--ink);box-shadow:0 1px 2px rgba(23,24,26,.08)}
+.ai-pane{display:none;flex:1 1 auto;min-height:0;flex-direction:column;overflow:hidden}
+.ai-pane.is-active{display:flex}
+/* 灵感会：左右切换的回答卡；右栏够宽时两列并排 */
+.ans-strip{display:grid;grid-auto-flow:column;grid-auto-columns:100%;gap:8px;align-content:start;overflow-x:auto;overscroll-behavior-x:contain;scroll-snap-type:x mandatory;scrollbar-width:none;padding-bottom:2px}
+.ans-strip::-webkit-scrollbar{display:none}
+.ans-strip.is-paged{display:flex;flex-direction:column;overflow:visible}
+@container brain (min-width:660px){.ans-strip{grid-auto-flow:row;grid-template-columns:repeat(2,minmax(0,1fr));overflow:visible;align-content:start}}
+.ans-wrap{scroll-snap-align:start;min-width:0}
+.ans-nav{display:flex;align-items:center;gap:6px;padding:2px 14px 0;font-size:11px;color:var(--ink-4)}
+.ans-nav .dots{display:flex;gap:4px;align-items:center}
+.ans-nav .dot{width:5px;height:5px;border-radius:50%;background:var(--line-2)}
+.ans-nav .dot.is-on{background:var(--accent)}
+.ans-nav button{width:22px;height:22px;border-radius:6px;color:var(--ink-3);display:grid;place-items:center;font-size:12px}
+.ans-nav button:hover{background:var(--bg-sunken);color:var(--ink)}
+.ans-nav .hint{margin-left:auto}
+.ai-body{flex:1 1 0;min-height:0;overflow-y:auto;padding:10px 14px 14px}
+.msg{margin-bottom:14px;font-size:12.5px;line-height:1.8}
+.msg .role{font-size:10.5px;letter-spacing:.05em;color:var(--ink-4);margin-bottom:4px}
+.msg.user{display:flex;flex-direction:column;align-items:flex-end}
+.msg.user .body{max-width:88%;color:var(--ink-2);background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:7px 10px;overflow-wrap:anywhere;white-space:pre-wrap}
+.msg .body{overflow-wrap:anywhere}
+.msg .body p{margin:0 0 8px}
+.ai-empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;text-align:center;font-size:12px;line-height:1.7;color:var(--ink-4);pointer-events:none}
+
+/* 灵感会：一轮多答，卡片按栏宽纵排 */
+.round-bar{display:flex;align-items:center;gap:6px;padding:8px 14px 4px;font-size:11px;color:var(--ink-4)}
+.round-bar select{max-width:190px;font-size:11.5px;color:var(--ink-2);border:1px solid var(--line);border-radius:6px;background:var(--bg);padding:2px 4px;min-width:0}
+.round-q{font-size:13px;line-height:1.75;color:var(--ink);padding:8px 10px;border-radius:10px;background:var(--bg);border:1px solid var(--line);margin:0 0 10px;overflow-wrap:anywhere;white-space:pre-wrap}
+.ans{border-radius:10px;background:var(--bg);border:1px solid var(--line);padding:9px 10px;margin-bottom:8px}
+.ans-top{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--ink-3)}
+.ans-top .m{color:var(--accent);font-weight:500}
+.ans-top .t{color:var(--ink-2);font-size:11.5px}
+.ans-top .star{margin-left:auto;width:22px;height:22px;display:grid;place-items:center;border-radius:5px;color:var(--ink-4)}
+.ans-top .star:hover{background:var(--bg-sunken)}
+.ans-top .star[aria-pressed=true]{color:var(--amber)}
+.ans-body{font-size:12.5px;line-height:1.8;color:var(--ink-2);margin:5px 0 7px;overflow-wrap:anywhere;white-space:pre-wrap}
+.ans-act{display:flex;align-items:center;gap:4px}
+.ans-act button{height:24px;padding:0 8px;border-radius:6px;font-size:11px;color:var(--ink-3)}
+.ans-act button:hover{background:var(--bg-sunken);color:var(--ink)}
+.ans.pending .ans-body{color:var(--ink-4)}
+.ask-row{display:flex;gap:6px;align-items:flex-end;border-top:1px solid var(--line);padding:10px 14px 12px}
+.ask-row textarea{flex:1;min-height:56px;max-height:130px;resize:none;border:1px solid var(--line);border-radius:10px;padding:7px 9px;font:12.5px/1.65 var(--sans);background:var(--bg);outline:none}
+.ask-row textarea:focus{border-color:var(--line-2)}
+.pick{display:flex;gap:4px 10px;flex-wrap:wrap;padding:0 14px 8px;font-size:11.5px;color:var(--ink-3)}
+.pick label{display:inline-flex;align-items:center;gap:4px}
+.pick input{accent-color:var(--accent);margin:0}
+
+/* 用语标记 */
+.rule-list{padding:0 0 8px}
+.rule{display:flex;align-items:flex-start;gap:8px;padding:9px 0;border-bottom:1px solid var(--line)}
+.rule:last-child{border-bottom:0}
+.rule .sw{position:relative;width:28px;height:16px;flex:none;margin-top:2px}
+.rule .sw input{position:absolute;inset:0;opacity:0;cursor:pointer;margin:0}
+.rule .sw i{display:block;width:28px;height:16px;border-radius:999px;background:var(--line-2);transition:background .16s}
+.rule .sw i::after{content:"";display:block;width:12px;height:12px;border-radius:50%;background:#fff;margin:2px;transition:transform .16s;box-shadow:0 1px 2px rgba(23,24,26,.2)}
+.rule .sw input:checked+i{background:var(--green)}
+.rule .sw input:checked+i::after{transform:translateX(12px)}
+.rule .txt{flex:1;min-width:0}
+.rule .name{font-size:12.5px;color:var(--ink)}
+.rule .pat{font-size:11px;color:var(--ink-4);overflow-wrap:anywhere}
+.rule .hits{font-size:11px;color:var(--amber);font-variant-numeric:tabular-nums;white-space:nowrap;margin-top:1px}
+.rule .del{width:20px;height:20px;border-radius:4px;color:var(--ink-4);display:grid;place-items:center;font-size:13px}
+.rule .del:hover{background:var(--bg-sunken);color:var(--del-ink)}
+.rule-new{display:flex;flex-direction:column;gap:6px;padding:10px 0 0;border-top:1px solid var(--line)}
+.rule-new .row2{display:flex;gap:6px}
+.rule-new input,.rule-new select{border:1px solid var(--line-2);border-radius:7px;padding:4px 6px;font-size:12px;background:var(--bg);min-width:0;width:100%}
+.rule-new select{width:auto}
+.rule-note{font-size:11px;color:var(--ink-4);line-height:1.7;margin:0 0 6px}
+
+/* 标点整理：复用项目 dialog 风格 */
+dialog{border:1px solid var(--line);border-radius:14px;padding:0;width:min(560px,calc(100vw - 40px));color:var(--ink);background:var(--bg);box-shadow:0 24px 60px -24px rgba(23,24,26,.5)}
+dialog::backdrop{background:rgba(23,24,26,.22)}
+.dlg-head{padding:16px 18px 10px;border-bottom:1px solid var(--line)}
+.dlg-head h2{font-family:var(--serif);font-size:16px;font-weight:400;margin:0 0 3px}
+.dlg-head p{margin:0;font-size:11.5px;color:var(--ink-4)}
+.dlg-body{padding:12px 18px;max-height:min(52vh,420px);overflow:auto}
+.dlg-foot{display:flex;align-items:center;gap:8px;padding:11px 18px;border-top:1px solid var(--line)}
+.dlg-foot .spacer{margin-left:auto}
+.diff{display:grid;grid-template-columns:1fr 1fr;gap:8px 14px}
+.diff .lbl{font-size:10.5px;color:var(--ink-4);margin-bottom:2px}
+.diff p{font-family:var(--serif);font-size:14px;line-height:1.85;margin:0;white-space:pre-wrap;overflow-wrap:anywhere;text-indent:0}
+.diff mark{background:var(--accent-soft);color:var(--accent);box-shadow:inset 0 -1px 0 var(--accent-line)}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="titlebar">
+    <div class="tb-group">
+      <button class="tb-btn" title="返回书架"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M2.6 7.2 8 2.7l5.4 4.5V13a.8.8 0 0 1-.8.8H9.6V9.6H6.4v4.2H3.4a.8.8 0 0 1-.8-.8z"/></svg></button>
+    </div>
+    <span class="tb-sep"></span>
+    <span class="tb-brand">墨渡</span>
+    <span class="tb-file">《雾港残信》</span>
+    <div class="win-group"><button class="win-btn" aria-label="最小化">—</button><button class="win-btn" aria-label="最大化">□</button><button class="win-btn close" aria-label="关闭">×</button></div>
+  </div>
+
+  <div class="workspace">
+    <div class="studio">
+      <div class="studio-grid">
+        <!-- 目录 -->
+        <aside class="col col-nav">
+          <div class="nav-head">
+            <span class="nav-title">目录列表</span>
+            <div class="nav-tools">
+              <button title="结构" aria-pressed="true"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M2.5 3.5h9M2.5 7h9M2.5 10.5h6"/></svg></button>
+              <button title="大纲"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2.5" y="2.5" width="9" height="3.4" rx="1"/><rect x="2.5" y="8.1" width="9" height="3.4" rx="1"/></svg></button>
+              <button title="新建章节"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 3.4v9.2M3.4 8h9.2"/></svg></button>
+            </div>
+          </div>
+          <div class="nav-sub"><span>全书 <b>2,418</b> 字</span><span><b id="nav-chaps">3</b> 章</span></div>
+          <div class="nav-scroll">
+            <button class="vol">卷一 · 潮水退去之后<span class="line"></span><span class="n">3 章</span></button>
+            <button class="chap is-active"><span class="ico"><svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M2.6 3.4h8.8v7.2H2.6z"/></svg></span><span class="nm">雨夜来客</span><span class="wc" id="wc-0">—</span></button>
+            <button class="chap"><span class="ico"><svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M2.6 3.4h8.8v7.2H2.6z"/></svg></span><span class="nm">潮痕</span><span class="wc">—</span></button>
+            <button class="chap"><span class="ico"><svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M2.6 3.4h8.8v7.2H2.6z"/></svg></span><span class="nm">旧钟楼</span><span class="wc">—</span></button>
+          </div>
+        </aside>
+
+        <!-- 正文 -->
+        <section class="col col-main">
+          <div class="ed-head">
+            <div class="pill">
+              <button class="pill-btn" title="折叠目录"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M2.5 3.5h9M2.5 7h9M2.5 10.5h6"/></svg></button>
+              <span class="pill-sep"></span>
+              <div class="crumb-pill"><span class="vol-txt">卷一</span><span class="sep-i">›</span><span class="chapter">雨夜来客</span></div>
+            </div>
+            <div class="right">
+              <div class="pill">
+                <button class="pill-btn" id="btn-history" title="章节版本历史"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 5v5h5M3.7 9a8.5 8.5 0 1 1 .5 7M12 7v5l3.4 2"/></svg></button>
+                <button class="pill-btn" id="btn-rules" title="用语标记：全局设置，实时提示高频句式">用语标记<span id="rule-badge" style="font-variant-numeric:tabular-nums"></span></button>
+                <button class="pill-btn" id="btn-punct" title="把中文语境里的半角标点改为全角">标点整理</button>
+                <button class="pill-btn" id="btn-brain" title="多模型并行提问，每轮留档">灵感会</button>
+                <span class="pill-sep"></span>
+                <button class="pill-btn" id="btn-ai-toggle" title="显示 / 隐藏 AI 面板"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2.2" y="3.2" width="11.6" height="9.6" rx="1.7"/><path d="M9.6 3.2v9.6"/></svg></button>
+              </div>
+            </div>
+          </div>
+          <div class="ed-scroll" id="ed-scroll">
+            <article class="doc">
+              <h1>雨夜来客</h1>
+              <div class="meta">样稿 · 可直接编辑 · 选中一段试试划词改写</div>
+              <div class="doc-body" id="doc-body">
+                <p>码头的钟停在三点, 船却晚到了整整一夜。沈夜站在雨里，听着水拍到桥桩上。</p>
+                <p>她回头。不是风吹开的，而是有人从里面推开了门。门后没有灯, 只有一封折了一半的信。</p>
+                <p>她下意识攥紧了衣袖。收信人的名字被雨洇开, 最后一个字还认得出来：夜。</p>
+                <p>信是今夜送来的?</p>
+              </div>
+            </article>
+          </div>
+          <div class="ed-foot">
+            <span class="item">字数 <b id="word-count">0</b></span>
+            <span class="divider"></span>
+            <span class="item">编辑速度 <b>31</b> 字/分</span>
+            <span class="divider"></span>
+            <span class="item"><select id="chapter-state"><option>草稿</option><option>定稿</option><option>发布</option></select></span>
+            <div class="right">
+              <button id="undo" hidden>撤销上次修改</button>
+              <span class="item"><span class="save-dot"></span><span id="status" role="status">已保存</span></span>
+            </div>
+          </div>
+        </section>
+
+        <!-- 右侧：AI 面板 = 会话 / 灵感会 / 用语标记 -->
+        <aside class="col col-ai" id="side-ai">
+          <div class="ai-head"><span class="t" id="pane-title">AI 编辑器</span><span class="sp" id="pane-sub">本地书稿</span><button class="collapse" id="btn-ai-collapse" title="隐藏 AI 面板"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M10.4 3.2 5.6 8l4.8 4.8"/></svg></button></div>
+          <div class="ai-tabs">
+            <div class="seg" role="tablist">
+              <button role="tab" data-pane="chat" aria-selected="false">会话</button>
+              <button role="tab" data-pane="brain" aria-selected="false">灵感会</button>
+            </div>
+          </div>
+
+          <div class="ai-pane" data-pane="chat" role="tabpanel">
+            <div class="ai-body">
+              <div class="msg user"><div class="role">你</div><div class="body">帮我看看第三章的节奏。@雨夜来客</div></div>
+              <div class="msg ai"><div class="role">AI 编辑器</div><div class="body"><p>这一章现在的节奏是「慢—顿—再慢」。门被推开的动作写在第二段中段，位置是对的；但第三段连着两句内心动作，可以合并。</p><p>如果想保住悬念，可以在门后那封信上多停一拍，而不是继续写沈夜的反应。</p></div></div>
+            </div>
+            <div class="ask-row">
+              <textarea aria-label="给 AI 的消息" placeholder="描述你想要的改动，@ 引用资料，/ 使用技能"></textarea>
+              <button class="send-btn" title="发送" aria-disabled="true"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7 11.4V2.6M3.4 6.2 7 2.6l3.6 3.6"/></svg></button>
+            </div>
+          </div>
+
+          <div class="ai-pane" data-pane="brain" role="tabpanel">
+            <div class="round-bar"><span>轮次</span><select id="round-select" aria-label="历史轮次"></select><span style="margin-left:auto" id="round-meta"></span></div>
+            <div class="ans-nav" id="ans-nav">
+              <button type="button" id="ans-prev" aria-label="上一条回答">‹</button>
+              <span id="ans-pos">1 / 4</span>
+              <span class="dots" id="ans-dots"></span>
+              <button type="button" id="ans-next" aria-label="下一条回答">›</button>
+              <span class="hint" id="ans-hint">左右切换</span>
+            </div>
+            <div class="ai-body" id="round-body"></div>
+            <div id="brain-ask"></div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </div>
+</div>
+
+        </aside>
+      </div>
+    </div>
+  </div>
+</div>
+
+
+<!-- 用语标记：全局设置，按书库生效，不属于某一本书 -->
+<dialog id="rules-dialog" aria-labelledby="rules-title">
+  <div class="dlg-head"><h2 id="rules-title">用语标记</h2><p>全局设置 · 对所有作品生效；只做提示，不改正文，也不影响正文能否编辑</p></div>
+  <div class="dlg-body">
+    <label class="row2" style="align-items:center;gap:8px;margin-bottom:10px"><input type="checkbox" id="rules-global-on" checked> <span style="font-size:12.5px">在正文实时显示命中高亮</span></label>
+    <div class="rule-list" id="rule-list"></div>
+    <form class="rule-new" id="rule-form">
+      <div class="row2"><input id="rule-name" maxlength="24" placeholder="规则名，如：高频动作词" aria-label="规则名称"><select id="rule-kind" aria-label="规则类型"><option value="word">词语</option><option value="pair">同句句式</option></select></div>
+      <input id="rule-pattern" maxlength="80" placeholder="词语，例如：下意识" aria-label="匹配内容">
+      <div class="row2" style="align-items:center"><span id="rule-hint" style="font-size:11px;color:var(--ink-4);flex:1">精确匹配，区分前后文</span><button class="btn-sm" type="submit">添加规则</button></div>
+      <span id="rule-error" role="alert" style="color:var(--del-ink);font-size:11px"></span>
+    </form>
+  </div>
+  <div class="dlg-foot"><span style="font-size:11px;color:var(--ink-4)">规则保存在全局设置，换书后仍有效</span><span class="spacer"></span><button class="btn-sm" id="rules-close">完成</button></div>
+</dialog>
+
+
+<!-- 划词要求卡 -->
+<section class="ask" id="ask" role="dialog" aria-label="划词改写" hidden>
+  <div class="ask-head"><span id="ask-kicker">改写选区</span><span class="pill-tag" id="ask-scope">—</span><span style="margin-left:auto"><button class="btn-sm ghost" id="ask-close" aria-label="关闭" style="height:20px;padding:0 5px">×</button></span></div>
+  <blockquote class="ask-quote" id="ask-quote"></blockquote>
+  <textarea class="ask-input" id="ask-task" rows="2" maxlength="500" placeholder="想怎么改？比如：更克制，保留悬念。Ctrl + Enter 发送"></textarea>
+  <div class="chips" id="ask-chips">
+    <button class="chip" data-preset="在不改变意思的前提下润色，保留原有节奏。">润色</button>
+    <button class="chip" data-preset="压缩到更短，保留关键信息。">压缩</button>
+    <button class="chip" data-preset="增强画面感，不增加新情节。">增强画面</button>
+    <button class="chip" data-preset="只调整语序和断句，不动用词。">调整节奏</button>
+  </div>
+  <div class="ask-bar">
+    <div style="position:relative">
+      <button class="chip-btn" id="ask-model" aria-haspopup="menu" aria-expanded="false"><span id="ask-model-name">模型 A</span><svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 4.6 6 7.4l3-2.8"/></svg></button>
+      <div class="pop" id="model-pop" hidden><div class="menu-label">本次使用的模型</div></div>
+    </div>
+    <div style="position:relative">
+      <button class="chip-btn" id="ask-level" aria-haspopup="menu" aria-expanded="false"><span id="ask-level-name">发散 · 平衡</span><svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 4.6 6 7.4l3-2.8"/></svg></button>
+      <div class="pop" id="level-pop" hidden><div class="menu-label">允许改写到什么程度</div></div>
+    </div>
+    <button class="chip-btn is-off" id="ask-context" aria-pressed="false" title="把相邻段落一起发给模型">带上下文</button>
+    <button class="send-btn" id="ask-send" title="发送（Ctrl + Enter）" disabled><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7 11.4V2.6M3.4 6.2 7 2.6l3.6 3.6"/></svg></button>
+  </div>
+  <div class="ask-note"><span id="ask-note">原文不会先改，生成后在正文原位对照</span></div>
+</section>
+
+<dialog id="punct-dialog" aria-labelledby="punct-title">
+  <div class="dlg-head"><h2 id="punct-title">标点整理</h2><p id="punct-summary"></p></div>
+  <div class="dlg-body"><div class="diff" id="punct-diff"></div></div>
+  <div class="dlg-foot"><span style="font-size:11px;color:var(--ink-4)">只处理中文语境下的半角标点，链接、数字与英文不转换</span><span class="spacer"></span><button class="btn-sm" id="punct-cancel">取消</button><button class="btn-sm primary" id="punct-apply">应用</button></div>
+</dialog>
+
+<script>
+(() => {
+'use strict';
+const $ = id => document.getElementById(id);
+const mk = (tag, text, cls) => { const n = document.createElement(tag); if (text != null) n.textContent = text; if (cls) n.className = cls; return n; };
+const NOW = () => new Date();
+const range1 = () => document.createRange();
+const storageKey = 'miaowa-review-workbench-v1';
+const read = (key, fallback) => { try { return JSON.parse(localStorage.getItem(storageKey + ':' + key)) ?? fallback; } catch { return fallback; } };
+const save = (key, value) => { try { localStorage.setItem(storageKey + ':' + key, JSON.stringify(value)); } catch {} };
+const texts = root => { const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), out = []; while (w.nextNode()) out.push(w.currentNode); return out; };
+const MODEL_NAMES = ['模型 A', '模型 B', '模型 C', '模型 D'];
+const LEVELS = { 收敛: '只改明显需要动的表达，保留句子结构。', 平衡: '可调整措辞与节奏，不新增情节。', 发散: '可重组表达，不擅自改人物与设定。' };
+let pane = 'brain', doc = $('doc-body'), editorNodes = () => $('doc-body').querySelectorAll('p');
+const PANE_TITLES = { chat: 'AI 编辑器', brain: '灵感会' };
+function showPane(name) {
+  pane = name;
+  document.querySelectorAll('.ai-pane').forEach(p => p.classList.toggle('is-active', p.dataset.pane === name));
+  document.querySelectorAll('.seg [data-pane]').forEach(b => b.setAttribute('aria-selected', String(b.dataset.pane === name)));
+  $('pane-title').textContent = PANE_TITLES[name] || 'AI 编辑器';
+  $('pane-sub').textContent = name === 'chat' ? '本地书稿' : '单轮并行 · 留档';
+  document.body.classList.remove('ai-off');
+  if (name === 'brain') renderBrain();
+}
+document.querySelectorAll('.seg [data-pane]').forEach(b => b.onclick = () => showPane(b.dataset.pane));
+$('btn-brain').onclick = () => showPane('brain');
+$('btn-rules').onclick = openRules;
+$('rules-close').onclick = () => $('rules-dialog').close();
+$('btn-ai-toggle').onclick = () => document.body.classList.contains('ai-off') ? showPane(pane) : closeAi();
+$('btn-ai-collapse').onclick = closeAi;
+function closeAi() { document.body.classList.add('ai-off'); }
+$('btn-history').onclick = () => { $('status').textContent = '原型未接入版本历史'; };
+$('btn-punct').onclick = openPunct;
+
+/* ---------------- 用语标记：全局设置（跨书生效） ---------------- */
+const SETTINGS_KEY = 'global-writing-rules';
+let settings = read(SETTINGS_KEY, { showMarks: true, rules: [
+  { id: 'pair', name: '转折对照', kind: 'pair', pattern: '不是…而是', on: true },
+  { id: 'word', name: '常见动作词', kind: 'word', pattern: '下意识', on: true }
+] });
+let rules = settings.rules;
+let showMarks = settings.showMarks !== false;
+const persistRules = () => save(SETTINGS_KEY, { showMarks, rules });
+function openRules() { if ($('rules-dialog').open) return; renderRules(); $('rules-global-on').checked = showMarks; $('rules-dialog').showModal(); }
+$('rules-global-on').onchange = e => { showMarks = e.target.checked; persistRules(); paint(); };
+let revision = 0;
+
+// 正文任何改动都重扫（换书、手动输入、工具替换），只重算变化段落
+const proseEl = $('doc-body');
+new MutationObserver(() => paint()).observe(proseEl, { childList: true, characterData: true, subtree: true });
+proseEl.addEventListener('input', () => paint());
+
+
+/* ---------------- 用语标记：Range 高亮，不改 markup ---------------- */
+let frame = 0;
+const ruleCache = new WeakMap();
+function matches(value, rule) {
+  const hits = [];
+  if (rule.kind === 'word') { let at = 0; while ((at = value.indexOf(rule.pattern, at)) >= 0) { hits.push([at, at + rule.pattern.length]); at += rule.pattern.length; } return hits; }
+  const [a, b] = String(rule.pattern).split('…');
+  if (!a || !b) return hits;
+  for (const sent of value.matchAll(/[^。！？；!?;\n]+/gu)) {
+    const at = sent[0].indexOf(a);
+    if (at < 0) continue;
+    const mid = sent[0].indexOf(b, at + a.length);
+    if (mid < 0 || mid - at > 80) continue;
+    hits.push([sent.index + at, sent.index + Math.min(sent[0].length, mid + b.length + 12)]);
+  }
+  return hits;
+}
+function rangeAt(paragraph, start, end) {
+  const r = range1(); let remaining = start, set = false, done = false;
+  for (const n of texts(paragraph)) {
+    if (!set && remaining <= n.length) { r.setStart(n, remaining); set = true; }
+    if (set && end <= n.length + (done ? 0 : 0)) { /* end handled below */ }
+    if (set && !done && end <= n.length) { r.setEnd(n, end); done = true; break; }
+    remaining -= n.length; if (done) break;
+  }
+  if (!set) r.selectNodeContents(paragraph);
+  if (!done) r.selectNodeContents(paragraph);
+  return r;
+}
+let hitCounts = new Map();
+function paint() {
+  // 逐段推进：规则命中与正文变暗都在这里同步，避免下一帧才生效
+  {
+    const ranges = []; hitCounts = new Map();
+    for (const p of editorNodes()) {
+      const value = p.textContent;
+      let cached = ruleCache.get(p);
+      if (!cached || cached.value !== value || cached.revision !== revision) {
+        cached = { value, revision, hits: rules.filter(r => r.on).flatMap(r => matches(value, r).map(([s, e]) => [r.id, s, e])) };
+        ruleCache.set(p, cached);
+      }
+      for (const [id, s, e] of cached.hits) {
+        hitCounts.set(id, (hitCounts.get(id) || 0) + 1);
+        ranges.push(rangeAt(p, s, e));
+      }
+    }
+    if (window.CSS && CSS.highlights) CSS.highlights.set('wb-rules', new Highlight(...ranges));
+    const total = [...hitCounts.values()].reduce((a, b) => a + b, 0);
+    $('rule-badge').textContent = total ? ' ' + total : '';
+    $('rule-badge').style.color = total ? 'var(--amber)' : '';
+    $('btn-rules').classList.toggle('is-on', showMarks && total > 0);
+    $('btn-rules').title = '用语标记（全局设置）：本页命中 ' + total + ' 处';
+    for (const n of document.querySelectorAll('[data-hit]')) n.textContent = hitCounts.get(n.dataset.hit) || 0;
+    $('word-count').textContent = $('doc-body').textContent.replace(/\s/g, '').length.toLocaleString();
+    $('wc-0').textContent = $('word-count').textContent;
+  }
+}
+function renderRules() {
+  const list = $('rule-list'); list.replaceChildren();
+  for (const r of rules) {
+    const row = mk('div', null, 'rule');
+    const sw = mk('label', null, 'sw');
+    const input = document.createElement('input'); input.type = 'checkbox'; input.checked = r.on; input.setAttribute('aria-label', '启用 ' + r.name);
+    input.onchange = () => { r.on = input.checked; revision++; persistRules(); paint(); renderRules(); };
+    sw.append(input, document.createElement('i'));
+    const txt = mk('div', null, 'txt'); txt.append(mk('div', r.name, 'name'), mk('div', r.kind === 'pair' ? r.pattern.replace('…', ' … ') : '包含「' + r.pattern + '」', 'pat'));
+    const hits = mk('span', '0', 'hits'); hits.dataset.hit = r.id; hits.textContent = hitCounts.get(r.id) || 0;
+    const del = mk('button', '×', 'del'); del.type = 'button'; del.title = '删除规则'; del.setAttribute('aria-label', '删除 ' + r.name);
+    del.onclick = () => { rules = rules.filter(x => x !== r); revision++; persistRules(); paint(); renderRules(); };
+    row.append(sw, txt, hits, del); list.append(row);
+  }
+}
+$('rule-kind').onchange = () => {
+  const pair = $('rule-kind').value === 'pair';
+  $('rule-pattern').placeholder = pair ? '用 … 连接，例如：不是…而是' : '词语，例如：下意识';
+  $('rule-hint').textContent = pair ? '同一句内，区间不超过 80 字' : '精确匹配，区分前后文';
+};
+$('rule-form').onsubmit = e => {
+  e.preventDefault();
+  const name = $('rule-name').value.trim(), kind = $('rule-kind').value;
+  let pattern = $('rule-pattern').value.trim().replace(/\.{3,}/g, '…');
+  if (kind === 'pair') pattern = pattern.split('…').map(s => s.trim()).join('…');
+  const badPair = kind === 'pair' && (pattern.split('…').length !== 2 || pattern.split('…').some(s => !s));
+  if (!name || !pattern || badPair) { $('rule-error').textContent = '请填写规则名和有效的匹配内容。'; return; }
+  $('rule-error').textContent = '';
+  rules.push({ id: 'r' + Date.now().toString(36), name, kind, pattern, on: true });
+  revision++; persistRules(); $('rule-form').reset(); $('rule-kind').onchange(); paint(); renderRules();
+};
+
+/* ---------------- 标点整理 ---------------- */
+const PUNCT = { ',': '，', '.': '。', '?': '？', '!': '！', ':': '：', ';': '；' };
+let punctPlan = [];
+const protectedPattern = /(?:https?:\/\/[^\s\p{Script=Han}，。！？]+|[\w.+-]+@[\w.-]+\.[a-z]+|\b\d+(?:\.\d+)+\b|^[ \t]*\d+[.)][ \t]+|\b(?:[A-Za-z]\.){2,})/giu;
+function punctChanges(value) {
+  const guard = new Uint8Array(value.length);
+  for (const m of value.matchAll(protectedPattern)) guard.fill(1, m.index, m.index + m[0].length);
+  const out = [];
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    if (!guard[i] && PUNCT[ch] && /\p{Script=Han}/u.test(value[i - 1] || '') && !/[A-Za-z0-9]/u.test(value[i + 1] || '')) out.push(i);
+  }
+  return out;
+}
+function openPunct() {
+  punctPlan = texts(doc).map(n => ({ n, value: n.data, changes: punctChanges(n.data) })).filter(p => p.changes.length);
+  const count = punctPlan.reduce((s, p) => s + p.changes.length, 0);
+  $('punct-summary').textContent = count ? '本章找到 ' + count + ' 处可转换的半角标点，确认后替换为一次可撤销的修改。' : '本章没有需要转换的半角标点。';
+  const box = $('punct-diff'); box.replaceChildren();
+  for (const p of punctPlan) {
+    const cell = (label, after) => {
+      const wrap = mk('div'); wrap.append(mk('div', label, 'lbl'));
+      const line = mk('p'); let from = 0;
+      for (const i of p.changes) { line.append(p.value.slice(from, i), mk('mark', after ? PUNCT[p.value[i]] : p.value[i])); from = i + 1; }
+      line.append(p.value.slice(from)); wrap.append(line); return wrap;
+    };
+    box.append(cell('原文', false), cell('转换后', true));
+  }
+  $('punct-apply').disabled = !count;
+  $('punct-dialog').showModal();
+}
+$('punct-cancel').onclick = () => $('punct-dialog').close();
+$('punct-apply').onclick = () => {
+  if (punctPlan.some(p => !p.n.isConnected || p.n.data !== p.value)) { $('punct-dialog').close(); say('正文已变化，未应用'); return; }
+  remember();
+  for (const p of punctPlan) p.n.data = p.changes.reduceRight((s, i) => s.slice(0, i) + PUNCT[s[i]] + s.slice(i + 1), p.value);
+  $('punct-dialog').close(); paint(); say('已应用标点整理，可撤销');
+};
+
+/* ---------------- 划词改写 ---------------- */
+const ask = $('ask');
+let sel = null, job = null, undoHTML = null, model = MODEL_NAMES[0], level = '平衡', useContext = false, candidate = null;
+function say(text) { const s = $('status'); s.textContent = text; clearTimeout(say.t); say.t = setTimeout(() => s.textContent = '已保存', 4200); }
+function remember() { undoHTML = $('doc-body').innerHTML; $('undo').hidden = false; }
+$('undo').onclick = () => { if (undoHTML == null) return; abortJob(); $('doc-body').innerHTML = undoHTML; undoHTML = null; $('undo').hidden = true; paint(); say('已撤销上次修改'); };
+
+function positionAsk() {
+  if (ask.hidden || !sel) return;
+  const r = sel.range.getBoundingClientRect();
+  if (!r.width && !r.height) return;
+  const w = ask.offsetWidth, h = ask.offsetHeight;
+  let left = Math.max(10, Math.min(r.left, innerWidth - w - 10));
+  let top = r.bottom + 10;
+  if (top + h > innerHeight - 10) top = Math.max(10, r.top - h - 10);
+  ask.style.left = left + 'px'; ask.style.top = top + 'px';
+}
+addEventListener('resize', positionAsk);
+$('ed-scroll').addEventListener('scroll', () => { if (!ask.hidden) closeAsk(); positionCand && positionCand(); }, { passive: true });
+
+function closeAsk() { ask.hidden = true; closeMenus(); }
+function closeMenus() {
+  for (const id of ['model-pop', 'level-pop']) { $(id).hidden = true; }
+  $('ask-model').setAttribute('aria-expanded', 'false'); $('ask-level').setAttribute('aria-expanded', 'false');
+}
+function openAsk(range) {
+  const value = range.toString();
+  if (!value.trim() || !$('doc-body').contains(range.commonAncestorContainer)) return;
+  if (sel && rangesEqual(sel.range, range)) { positionAsk(); return; }
+  if (job) abortJob();
+  dropCandidate(false);
+  undoHTML = null; $('undo').hidden = true;
+  sel = { range: range.cloneRange(), value };
+  if (window.CSS && CSS.highlights) CSS.highlights.set('wb-sel', new Highlight(sel.range));
+  $('ask-quote').textContent = value.trim().length > 90 ? value.trim().slice(0, 90) + '…' : value.trim();
+  $('ask-scope').textContent = value.trim().length + ' 字';
+  $('ask-task').value = ''; $('ask-task').disabled = false; $('ask-send').disabled = false;
+  $('ask-note').textContent = '原文不会先改，生成后在正文原位对照';
+  ask.hidden = false; positionAsk(); $('ask-task').focus();
+}
+function rangesEqual(a, b) {
+  try { return a.compareBoundaryPoints(Range.START_TO_START, b) === 0 && a.compareBoundaryPoints(Range.END_TO_END, b) === 0; } catch { return false; }
+}
+function clampRange(r) { return $('doc-body').contains(r.startContainer) && $('doc-body').contains(r.endContainer); }
+
+doc.addEventListener('pointerup', () => {
+  if (job || !ask.hidden && ask.contains(document.activeElement)) return;
+  const s = getSelection();
+  const r = s && s.rangeCount ? s.getRangeAt(0) : null;
+  if (r && !r.collapsed && $('doc-body').contains(r.commonAncestorContainer)) openAsk(r);
+  else if (!ask.contains(document.activeElement)) closeAsk();
+});
+doc.addEventListener('keyup', e => {
+  if (!job && e.shiftKey && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) {
+    const s = getSelection(), r = s && s.rangeCount ? s.getRangeAt(0) : null;
+    if (r && !r.collapsed) openAsk(r);
+  }
+});
+document.addEventListener('pointerdown', e => {
+  if (ask.hidden) return;
+  if (ask.contains(e.target) || $('doc-body').contains(e.target)) return;
+  closeAsk();
+}, true);
+$('ask-close').onclick = () => { closeAsk(); say('已关闭要求框，原文未改'); };
+
+for (const chip of $('ask-chips').querySelectorAll('.chip')) {
+  chip.onclick = () => {
+    if ($('ask-task').disabled) return;
+    const f = $('ask-task');
+    f.value = [f.value.trim(), chip.dataset.preset].filter(Boolean).join('\n');
+    $('ask-task').focus(); syncSend();
+  };
+}
+function syncSend() { $('ask-send').disabled = !$('ask-task').value.trim(); }
+$('ask-task').oninput = syncSend;
+$('ask-task').onkeydown = e => {
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); startJob(); }
+  if (e.key === 'Escape') { closeAsk(); }
+  if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey) e.stopPropagation();
+};
+
+$('ask-model-name').textContent = model;
+const modelPop = $('model-pop');
+for (const name of MODEL_NAMES) {
+  const b = mk('button', name, 'menu-item'); b.type = 'button';
+  b.onclick = () => { model = name; $('ask-model-name').textContent = name; closeMenus(); paintModelCheck(); };
+  modelPop.append(b);
+}
+function paintModelCheck() { for (const b of modelPop.querySelectorAll('.menu-item')) { b.querySelector('.check')?.remove(); if (b.textContent === model) b.append(mk('span', '✓', 'check')); } }
+paintModelCheck();
+const levelPop = $('level-pop');
+for (const name of Object.keys(LEVELS)) {
+  const b = mk('button', '发散 · ' + name, 'menu-item'); b.type = 'button'; b.dataset.level = name;
+  b.onclick = () => { level = name; $('ask-level-name').textContent = '发散 · ' + name; closeMenus(); paintLevelCheck(); };
+  levelPop.append(b);
+}
+function paintLevelCheck() { for (const b of levelPop.querySelectorAll('.menu-item')) { b.querySelector('.check')?.remove(); if (b.dataset.level === level) b.append(mk('span', '✓', 'check')); } }
+paintLevelCheck();
+$('ask-model').onclick = e => { e.stopPropagation(); const open = modelPop.hidden; closeMenus(); modelPop.hidden = !open; $('ask-model').setAttribute('aria-expanded', String(open)); };
+$('ask-level').onclick = e => { e.stopPropagation(); const open = levelPop.hidden; closeMenus(); levelPop.hidden = !open; $('ask-level').setAttribute('aria-expanded', String(open)); };
+$('ask-context').onclick = () => { useContext = !useContext; $('ask-context').classList.toggle('is-off', !useContext); $('ask-context').setAttribute('aria-pressed', String(useContext)); };
+$('ask-send').onclick = startJob;
+
+/* 离线样例：不同要求给出不同走向，便于审核候选的呈现方式 */
+function sampleRewrite(value, task) {
+  const door = /不是风吹开的/.test(value);
+  if (door) {
+    if (/压缩/.test(task)) return value.replace(/不是风吹开的[，,]而是有人从里面推开了门[。.]?/, '有人从里面推开了门。');
+    if (/语序|断句|节奏/.test(task)) return value.replace(/不是风吹开的[，,]而是有人从里面推开了门[。.]?/, '风没有吹开门；有人从里面，推开了它。');
+    const byLevel = {
+      收敛: '门不是被风吹开的。有人从里面推开了它。',
+      平衡: '门从里面被推开了。风还在吹，那扇门却稳稳地开着。',
+      发散: '风扑在门上，门纹丝不动。紧接着，门缝从里面一点点宽了。'
+    };
+    if (/画面/.test(task)) return value.replace(/不是风吹开的[，,]而是有人从里面推开了门[。.]?/, byLevel[level] === byLevel.平衡 ? '风在门外一阵阵地撞。门轴轻响，门从里面开了。' : byLevel[level]);
+    return value.replace(/不是风吹开的[，,]而是有人从里面推开了门[。.]?/, byLevel[level]);
+  }
+  return tidy !== value ? tidy : '（样例候选）' + value;
+}
+function paragraphOf(range) {
+  let node = range.startContainer;
+  while (node && node !== doc && !(node.nodeType === 1 && (node.tagName === 'P' || node.tagName === 'DIV'))) node = node.parentNode;
+  return node && node !== doc ? node : null;
+}
+function positionCand() { if (candidate && candidate.box.isConnected) candidate.box.scrollIntoView({ block: 'nearest' }); }
+function reopenAsk() {
+  if (!sel) { say('选区已失效，请重新划选'); return; }
+  ask.hidden = false;
+  $('ask-task').disabled = false; $('ask-send').disabled = !$('ask-task').value.trim();
+  $('ask-note').textContent = '修改要求后再次发送，会替换这张候选，原文仍不变';
+  positionAsk(); $('ask-task').focus();
+}
+function dropCandidate(scroll = false) {
+  if (candidate?.box) candidate.box.remove();
+  candidate = null;
+  $('doc-body').classList.remove('is-working');
+}
+function startJob() {
+  if (!sel || !$('ask-task').value.trim()) return;
+  const range = sel.range;
+  if (!clampRange(range) || range.toString() !== sel.value) { say('选区已变化，请重新划选'); closeAsk(); return; }
+  if (job) abortJob();
+  const frozen = range.cloneRange();
+  const paragraph = paragraphOf(frozen);
+  const output = sampleRewrite(sel.value, $('ask-task').value);
+  let pre = 0; while (pre < output.length && output[pre] === sel.value[pre]) pre++;
+  let suf = 0; while (suf < output.length - pre && suf < sel.value.length - pre && output[output.length - 1 - suf] === sel.value[sel.value.length - 1 - suf]) suf++;
+  const a = pre, b = sel.value.length - suf, x = pre, y = output.length - suf;
+
+  $('ask-task').disabled = true; $('ask-send').disabled = true; closeMenus();
+  // 要求框先收起，正文与候选才是焦点；点候选里的「继续修改」可再展开
+  closeAsk();
+  dropCandidate();           // 先清旧候选（它会把正文恢复为正常），再进入生成态
+  $('doc-body').classList.add('is-working');
+
+  const box = mk('div', 'cand', 'cand'); box.setAttribute('role', 'group'); box.setAttribute('aria-label', '改写候选');
+  const head = mk('div', null, 'cand-head');
+  head.append(mk('span', '改写候选', 'kicker'), mk('span', model + ' · ' + level, 'who'), mk('span', '替换 ' + (b - a) + ' 字', ''), mk('span', '生成中…', 'state is-streaming'));
+  const body = mk('p', null, 'cand-body is-streaming');
+  const sameA = mk('span', sel.value.slice(0, a), 'same');
+  const stage = mk('span', '', 'chg');
+  const sameB = mk('span', sel.value.slice(b), 'same');
+  body.append(sameA, stage, sameB);
+  const meta = mk('div', '原文 ' + sel.value.length + ' 字 → ' + output.length + ' 字', 'cand-meta');
+  const act = mk('div', null, 'cand-act');
+  const applyBtn = mk('button', '用候选替换', 'btn-sm primary'); applyBtn.type = 'button'; applyBtn.disabled = true;
+  const retry = mk('button', '换个说法', 'btn-sm'); retry.type = 'button'; retry.disabled = true;
+  const keep = mk('button', '保留原文', 'btn-sm ghost'); keep.type = 'button';
+  const spacer = mk('span', '', 'spacer');
+  const more = mk('button', '对比原文', 'btn-sm ghost'); more.type = 'button';
+  const refine = mk('button', '继续修改', 'btn-sm'); refine.type = 'button';
+  act.append(retry, more, refine, spacer, keep, applyBtn);
+  box.append(head, body, meta, act);
+  // 候选紧跟在选区所在段落之后，正文保持可读
+  const anchor = paragraph && paragraph.parentNode === doc ? paragraph : [...doc.children].filter(n => n.tagName === 'P').at(-1) || doc.lastElementChild;
+  if (anchor.parentNode === doc) doc.insertBefore(box, anchor.nextSibling);
+  else doc.append(box);
+
+  const delta = output.length - sel.value.length;
+  meta.textContent = '原文 ' + sel.value.length + ' 字 → 候选 ' + output.length + ' 字（' + (delta > 0 ? '+' : '') + delta + '）' + (useContext ? ' · 已带相邻段落' : ' · 仅选区');
+  candidate = { box, body, stage, head, output, applyBtn, retry, keep, more, value: sel.value, a, b, x, y, range: frozen };
+  more.onclick = () => toggleCompare();
+  refine.onclick = () => reopenAsk();
+  keep.onclick = () => { dropCandidate(); closeAsk(); say('已保留原文'); };
+  applyBtn.onclick = () => applyCandidate();
+  retry.onclick = () => {
+    if (!sel) { say('选区已失效，请重新划选'); return; }
+    abortJob(false);
+    startJob();
+  };
+
+  let i = 0;
+  job = {
+    timer: setInterval(() => {
+      i = Math.min(output.length, i + 2);
+      if (!candidate || !candidate.box.isConnected || !clampRange(frozen) || frozen.toString() !== sel.value) { abortJob(); say('选区已改变，已停止生成；原文未改'); return; }
+      const shown = output.slice(0, i);
+      if (shown.length <= x) { stage.textContent = ''; stage.append(mk('i', '', 'caret')); }
+      else stage.textContent = shown.slice(x, Math.min(shown.length, y));
+      if (i >= output.length) setTimeout(finishJob, 180);
+    }, 34)
+  };
+}
+function finishJob() {
+  if (!job || !candidate) return;
+  clearInterval(job.timer); job = null;
+  $('doc-body').classList.remove('is-working');
+  $('ask-task').disabled = false; $('ask-send').disabled = false; $('ask-note').textContent = '生成完成，原文仍未改';
+  const c = candidate;
+  c.body.classList.remove('is-streaming'); c.body.querySelector('.caret')?.remove();
+  c.body.replaceChildren();
+  c.body.append(mk('span', c.value.slice(0, c.a), 'same'), mk('span', c.output.slice(c.x, c.y), 'chg'), mk('span', c.value.slice(c.b), 'same'));
+  // 在候选里标出它自己命中的规则，方便对照上文审校
+  const range = range1(); const hit = rules.filter(r => r.on).flatMap(r => matches(c.output, r));
+  if (hit.length && body_text(c.body)) {
+    const label = mk('span', '', 'rulehit'); label.textContent = '命中 ' + hit.length + ' 处用语规则';
+    c.head.append(label);
+  }
+  c.head.querySelector('.state').replaceWith(mk('span', '原文未改', 'state'));
+  c.applyBtn.disabled = false; c.retry.disabled = false;
+  sel = null;
+  say('候选已生成，点「用候选替换」才写入正文');
+}
+function body_text(el) { return el.textContent; }
+function abortJob(clearSelection = true) {
+  if (job) clearInterval(job.timer);
+  job = null;
+  const c = candidate;
+  if (c) { c.head.querySelector('.state')?.replaceWith(mk('span', '已停止', 'state')); c.body.classList.remove('is-streaming'); c.body.querySelector('.caret')?.remove(); c.applyBtn.disabled = true; c.retry.disabled = true; }
+  $('doc-body').classList.remove('is-working');
+  $('ask-task').disabled = false; $('ask-send').disabled = !$('ask-task').value.trim();
+  $('ask-note').textContent = '已停止，原文未改';
+  if (clearSelection) sel = null;
+}
+function applyCandidate() {
+  const c = candidate;
+  if (!c || c.applyBtn.disabled) return;
+  if (!clampRange(c.range) || c.range.toString() !== c.value) { dropCandidate(); closeAsk(); say('正文已变化，未替换'); return; }
+  remember();
+  c.range.deleteContents(); c.range.insertNode(document.createTextNode(c.output));
+  const kept = c.output;
+  dropCandidate(); closeAsk(); sel = null; job = null;
+  $('ask-task').disabled = false; $('ask-task').value = ''; $('ask-send').disabled = true;
+  $('ask-note').textContent = '原文不会先改，生成后在正文原位对照';
+  if (window.CSS && CSS.highlights) CSS.highlights.delete('wb-sel');
+  paint(); say('已替换为候选，可撤销');
+}
+function toggleCompare() {
+  const c = candidate;
+  if (!c) return;
+  const dlg = $('punct-dialog');
+  $('punct-title').textContent = '原文与候选';
+  $('punct-summary').textContent = '候选尚未写入正文。差异只标出改动位置。';
+  const box = $('punct-diff'); box.replaceChildren();
+  const cell = (label, text, ranges, cls) => {
+    const wrap = mk('div'); wrap.append(mk('div', label, 'lbl'));
+    const line = mk('p'); line.style.whiteSpace = 'pre-wrap'; line.textContent = text; wrap.append(line); return wrap;
+  };
+  const before = mk('div'); before.append(mk('div', '原文', 'lbl'));
+  const bp = mk('p'); bp.textContent = c.value.slice(0, c.a) + c.value.slice(c.a, c.b) + c.value.slice(c.b);
+  const markB = mk('mark'); markB.textContent = c.value.slice(c.a, c.b); bp.textContent = ''; bp.append(document.createTextNode(c.value.slice(0, c.a)), markB, document.createTextNode(c.value.slice(c.b)));
+  before.append(bp);
+  const after = mk('div'); after.append(mk('div', '候选', 'lbl'));
+  const ap = mk('p'); const markA = mk('mark'); markA.textContent = c.output.slice(c.x, c.y);
+  ap.append(document.createTextNode(c.output.slice(0, c.x)), markA, document.createTextNode(c.output.slice(c.y)));
+  after.append(ap);
+  box.append(before, after);
+  $('punct-apply').textContent = '用候选替换';
+  $('punct-apply').disabled = false;
+  $('punct-apply').onclick = () => { dlg.close(); applyCandidate(); };
+  dlg.showModal();
+}
+$('punct-dialog').addEventListener('close', () => {
+  if ($('punct-apply').textContent === '用候选替换') {
+    $('punct-apply').textContent = '应用';
+    $('punct-apply').onclick = () => applyPunct();
+  }
+});
+function applyPunct() {
+  if (punctPlan.some(p => !p.n.isConnected || p.n.data !== p.value)) { $('punct-dialog').close(); say('正文已变化，未应用'); return; }
+  remember();
+  for (const p of punctPlan) p.n.data = p.changes.reduceRight((s, i) => s.slice(0, i) + PUNCT[s[i]] + s.slice(i + 1), p.value);
+  $('punct-dialog').close(); paint(); say('已应用标点整理，可撤销');
+}
+
+/* ---------------- 灵感会：一轮多答 + 历史留档 ---------------- */
+const SCENARIOS = [
+  ['让信成为一张回执', '信封背面不是署名，而是沈夜三年前亲手盖过的章。它是一张回执：当年她以为没人收到的那封求救信，今夜才有了答复。'],
+  ['让送信人消失在误会里', '邻居说门外一直没人。沈夜翻开信，发现里面写着她方才在门前说过的话。读者会先怀疑邻居，再被送信人的线索牵走。'],
+  ['让时钟先作证', '信上只有一行「钟响之后再读」。她赶到码头时，停了整整一夜的钟恰好敲了一声。先给行动理由，推迟交代来客身份。'],
+  ['让来客有一个普通身份', '门外是送鱼的邻家姑娘。真正的异样是：她习惯喊沈夜的乳名，这次却叫了信封上那个从未有人用过的全名。']
+];
+const seed = {
+  id: 'seed', time: '示例记录', question: '雨夜来客不直接露面，怎样让这封信带出悬念？',
+  answers: SCENARIOS.map(([title, text], i) => ({ model: MODEL_NAMES[i], title, text, star: i === 0 || i === 2, complete: true })),
+  chats: {}
+};
+let rounds = read('rounds', [seed]);
+let roundId = rounds[0]?.id ?? null, chatFor = null, running = new Set(), draft = '';
+
+const store = () => save('rounds', rounds);
+const current = () => rounds.find(r => r.id === roundId);
+
+function renderBrain(mode = 'round') {
+  const select = $('round-select'); select.replaceChildren();
+  for (const r of rounds) { const o = document.createElement('option'); o.value = r.id; o.textContent = r.question.length > 34 ? r.question.slice(0, 34) + '…' : r.question; select.append(o); }
+  const fresh = mk('option', '＋ 新的一轮'); fresh.value = 'new'; select.append(fresh);
+  select.value = roundId ?? 'new';
+  select.onchange = () => { if (select.value === 'new') { roundId = null; chatFor = null; renderBrain(); $('round-question')?.focus(); } else { roundId = select.value; chatFor = null; renderBrain(); } };
+  const body = $('round-body'), askBox = $('brain-ask');
+  body.replaceChildren(); askBox.replaceChildren();
+  const r = current();
+  if (!r || !roundId) { $('round-meta').textContent = ''; makeDraft(askBox); return; }
+  $('round-meta').textContent = r.time + ' · ' + r.answers.length + ' 个模型' + (chatFor ? ' · 单模型续聊' : '');
+  body.append(mk('p', r.question, 'round-q'));
+  if (chatFor) {
+    const back = mk('div', '', 'ans-act'); back.style.marginBottom = '8px';
+    const b = mk('button', '← 回到这一轮的四个回答'); b.type = 'button'; b.onclick = () => { chatFor = null; renderBrain(); };
+    back.append(b); body.append(back);
+    const answer = r.answers.find(a => a.model === chatFor);
+    const card = mk('div', null, 'ans'); card.append(mk('div', chatFor + ' · ' + (answer.title || ''), 'ans-body'));
+    const quote = mk('div', null, 'ans-body'); quote.textContent = answer.text; card.append(quote); body.append(card);
+    for (const turn of r.chats[chatFor] || []) {
+      body.append(mk('div', '你：' + turn.question, 'msg user'));
+      const a = mk('div', null, 'msg'); a.append(mk('div', chatFor + '（样例）', 'role'), mk('div', turn.answer, 'body')); body.append(a);
+    }
+    makeFollowUp(askBox, r, chatFor);
+    return;
+  }
+  const strip = mk('div', '', 'ans-strip');
+  strip.setAttribute('role', 'list');
+  strip.addEventListener('scroll', () => { clearTimeout(strip.tick); strip.tick = setTimeout(syncSlide, 90); }, { passive: true });
+  for (const [index, a] of r.answers.entries()) {
+    const card = mk('div', null, a.complete ? 'ans' : 'ans pending');
+    card.setAttribute('role', 'listitem');
+    const top = mk('div', '', 'ans-top');
+    top.append(mk('span', '第 ' + (index + 1) + ' 条', 'small'), mk('span', a.model, 'm'), mk('span', a.title || (a.complete ? '' : '等待回复…'), 't'));
+    if (a.complete) {
+      const star = mk('button', a.star ? '★' : '☆', 'star'); star.type = 'button';
+      star.title = '收藏这一条'; star.setAttribute('aria-pressed', String(!!a.star)); star.setAttribute('aria-label', '收藏 ' + a.model + ' 的回答');
+      star.onclick = () => { a.star = !a.star; star.textContent = a.star ? '★' : '☆'; star.setAttribute('aria-pressed', String(a.star)); store(); };
+      top.append(star);
+    }
+    card.append(top);
+    card.append(mk('div', a.complete ? a.text : '本轮回复已中断，可复用问题重新发起。', 'ans-body'));
+    if (a.complete) {
+      const act = mk('div', '', 'ans-act');
+      const cont = mk('button', '用此模型继续'); cont.type = 'button'; cont.onclick = () => { chatFor = a.model; renderBrain(); $('followup')?.focus(); };
+      const copy = mk('button', '复制'); copy.type = 'button'; copy.onclick = async () => { try { await navigator.clipboard.writeText(a.text); say('已复制 ' + a.model + ' 的回答'); } catch { say('无法访问剪贴板'); } };
+      act.append(cont, copy); card.append(act);
+    }
+    const wrap = mk('div', '', 'ans-wrap'); wrap.dataset.index = String(index); wrap.append(card);
+    strip.append(wrap);
+  }
+  body.append(strip);
+  currentStrip = strip;
+  syncSlide();
+  const bar = mk('div', '', 'ans-act'); bar.style.margin = '4px 0 10px';
+  const reuse = mk('button', '复用问题，再发一轮'); reuse.type = 'button'; reuse.onclick = () => { roundId = null; draft = r.question; renderBrain(); $('round-question')?.focus(); };
+  bar.append(reuse); body.append(bar);
+  makeDraft(askBox, true);
+}
+/* 轮播：窄栏一次一条（左右切换），宽栏自动两列 */
+let currentStrip = null;
+const answerCount = () => currentStrip ? currentStrip.children.length : 0;
+const perView = () => currentStrip && getComputedStyle(currentStrip).gridAutoFlow === 'row' ? 2 : 1;
+function slideTo(index) {
+  if (!currentStrip) return;
+  const target = currentStrip.children[Math.max(0, Math.min(index, answerCount() - 1))];
+  if (!target) return;
+  if (perView() > 1) { syncSlide(); return; }
+  // 按「第几张卡 × 卡宽」定位，避免平滑滚动中途的位置抖动影响下一次点击
+  const i = Number(target.dataset.index);
+  currentStrip.scrollTo({ left: i * (target.offsetWidth + 8), behavior: 'smooth' });
+  currentSlide = i;
+  syncSlide();
+}
+function syncSlide() {
+  const n = answerCount(), pv = perView();
+  if (!currentStrip) return;
+  const scrollable = pv === 1 && n > 1;
+  if (scrollable) {
+    const pvWidth = currentStrip.children[0]?.offsetWidth || 1;
+    currentSlide = Math.max(0, Math.min(n - 1, Math.round(currentStrip.scrollLeft / (pvWidth + 8))));
+  } else currentSlide = 0;
+  $('ans-pos').textContent = n ? (scrollable ? (currentSlide + 1) + ' / ' + n : '全部 ' + n + ' 条') : '—';
+  const dots = $('ans-dots'); dots.replaceChildren();
+  if (scrollable) for (let i = 0; i < n; i++) dots.append(mk('i', '', 'dot' + (i === currentSlide ? ' is-on' : '')));
+  $('ans-prev').disabled = !scrollable; $('ans-next').disabled = !scrollable;
+  $('ans-hint').textContent = n ? (scrollable ? '左右切换 · 左滑也不丢正文' : '两列并排 · 右栏再宽些可减半') : '';
+}
+let currentSlide = 0;
+$('ans-prev').onclick = () => slideTo(Math.max(0, currentSlide - 1));
+
+// 右栏尺寸变化时重排列：窄栏一条一条切换，宽栏两列并排
+const brainPane = document.getElementById('side-ai');
+if (brainPane && window.ResizeObserver) new ResizeObserver(() => syncSlide()).observe(brainPane);
+$('ans-next').onclick = () => slideTo(Math.min(answerCount() - 1, currentSlide + 1));
+addEventListener('resize', () => syncSlide());
+function makeDraft(host, inline = false) {
+  const pick = mk('div', '', 'pick');
+
+  for (const name of MODEL_NAMES) {
+    const label = document.createElement('label'); const c = document.createElement('input');
+    c.type = 'checkbox'; c.value = name; c.checked = true; c.className = 'pick-model';
+    label.append(c, document.createTextNode(name)); pick.append(label);
+  }
+  const row = mk('div', '', 'ask-row');
+  const field = document.createElement('textarea'); field.id = 'round-question'; field.rows = 2; field.value = draft; field.placeholder = '这一轮想讨论什么？至少选两个模型';
+  field.oninput = () => { draft = field.value; };
+  const send = mk('button', '', 'send-btn'); send.type = 'button'; send.title = '发起一轮（Demo 使用预设回答）';
+  send.innerHTML = '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7 11.4V2.6M3.4 6.2 7 2.6l3.6 3.6"/></svg>';
+  const err = mk('div', '', 'rule-note'); err.style.padding = '0 0 6px'; err.setAttribute('role', 'alert');
+  const submit = () => {
+    const q = field.value.trim(), chosen = [...pick.querySelectorAll('input:checked')].map(i => i.value);
+    if (!q || chosen.length < 2) { err.textContent = '请填写问题，并至少选择两个模型。'; return; }
+    err.textContent = '';
+    const round = { id: 'r' + Date.now().toString(36), time: NOW().toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }), question: q, answers: chosen.map(m => ({ model: m, complete: false, star: false })), chats: {} };
+    rounds.unshift(round); roundId = round.id; draft = ''; running.add(round.id); store(); renderBrain();
+    round.answers.forEach((a, i) => setTimeout(() => {
+      const [title, text] = SCENARIOS[MODEL_NAMES.indexOf(a.model)];
+      Object.assign(a, { title, text, complete: true });
+      if (round.answers.every(x => x.complete)) running.delete(round.id);
+      store();
+      if (roundId === round.id && pane === 'brain' && !chatFor) renderBrain();
+    }, 420 + i * 360));
+  };
+  send.onclick = submit;
+  field.onkeydown = e => { if (e.isComposing) return; if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(); } };
+  row.append(field, send);
+  host.append(inline ? mk('div', '再次发起一轮 · 与原轮次互不覆盖', 'rule-note') : mk('div', '单轮并行 · 记录整轮问题与回答', 'rule-note'), pick, row, err);
+  if (inline) { const sp = mk('span', '', 'spacer'); }
+}
+function makeFollowUp(host, round, who) {
+  const row = mk('div', '', 'ask-row');
+  const field = document.createElement('textarea'); field.id = 'followup'; field.rows = 2; field.placeholder = '沿这条回答追问…';
+  const send = mk('button', '', 'send-btn'); send.type = 'button'; send.title = '发送追问';
+  send.innerHTML = '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7 11.4V2.6M3.4 6.2 7 2.6l3.6 3.6"/></svg>';
+  send.onclick = () => {
+    const q = field.value.trim(); if (!q) return;
+    (round.chats[who] ||= []).push({ question: q, answer: '先让沈夜做出一个错误判断，再在下一段留一处能推翻它的细节。' });
+    store(); renderBrain();
+  };
+  row.append(field, send);
+  host.append(mk('div', '只带原问题和这一条回答，不混入另外三条', 'rule-note'), row);
+}
+
+/* ---------------- 启动 ---------------- */
+paint();
+showPane('brain');
+$('wc-0').textContent = $('word-count').textContent;
+window.__reviewDemo = { get pane() { return pane; }, get rounds() { return rounds.length; } };
+})();
+</script>
+</body>
+</html>
+
+
+
