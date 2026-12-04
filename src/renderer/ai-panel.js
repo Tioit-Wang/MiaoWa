@@ -627,4 +627,16 @@
     onEvent,
     hasKey: () => true,
   };
+
+  /** 灵感会接管右栏时，先把会话区与输入框让出来 */
+  function setMode(brain) {
+    const messages = document.querySelector('#ai-messages');
+    const composer = document.querySelector('.composer');
+    if (messages) messages.hidden = Boolean(brain);
+    if (composer) composer.hidden = Boolean(brain);
+    const pane = document.querySelector('#wt-brain-pane');
+    if (pane) pane.hidden = !brain;
+    document.querySelector('#panel-ai')?.classList.toggle('is-brain', Boolean(brain));
+  }
+  window.MW_AI.setMode = setMode;
 })();

@@ -51,6 +51,11 @@ export const PROVIDER_PRESETS = {
   },
 };
 
+const DEFAULT_RULES = [
+  { id: 'r-cliche', name: '转折对照', kind: 'pair', pattern: '不是…而是', on: true },
+  { id: 'r-action', name: '常见动作词', kind: 'word', pattern: '下意识', on: true },
+];
+
 export const DEFAULT_SETTINGS = {
   onboardingDone: false,
   theme: 'light',
@@ -60,6 +65,8 @@ export const DEFAULT_SETTINGS = {
   showChapterNumbers: false,
   locale: 'zh-CN',
   mcpServers: {},
+  // 用语标记是全局设置：所有作品共用同一套规则
+  writingRules: { show: true, rules: DEFAULT_RULES },
   model: {
     providerId: 'deepseek',
     apiStyle: 'openai-completions',
@@ -90,6 +97,28 @@ function oneOf(v, list, def) {
   return list.includes(v) ? v : def;
 }
 
+/** 用语标记：全局规则，脏数据一律丢弃，规则数设上限 */
+export function normalizeWritingRules(input, base = DEFAULT_SETTINGS.writingRules) {
+  const s = input && typeof input === 'object' ? input : {};
+  const fallback = base && Array.isArray(base.rules) ? base.rules : DEFAULT_RULES;
+  const seen = new Set();
+  const rules = (Array.isArray(s.rules) ? s.rules : fallback).slice(0, 40).flatMap((r, i) => {
+    if (!r || typeof r !== 'object') return [];
+    const name = typeof r.name === 'string' ? r.name.trim().slice(0, 30) : '';
+    const pattern = typeof r.pattern === 'string' ? r.pattern.trim().slice(0, 120) : '';
+    if (!name || !pattern) return [];
+    const kind = r.kind === 'pair' ? 'pair' : 'word';
+    if (kind === 'pair' && (pattern.split('…').length !== 2 || pattern.split('…').some(x => !x))) return [];
+    const id = typeof r.id === 'string' && /^[a-zA-Z0-9_-]{1,40}$/.test(r.id) && !seen.has(r.id)
+      ? r.id
+      : 'r' + i + '-' + Math.abs([...name + pattern].reduce((a, c) => (a * 31 + c.charCodeAt(0)) | 0, 7)).toString(36);
+    if (seen.has(id)) return [];
+    seen.add(id);
+    return [{ id, name, kind, pattern, on: r.on !== false }];
+  });
+  return { show: typeof s.show === 'boolean' ? s.show : base?.show !== false, rules };
+}
+
 /** 合并 + 校验：任何来自渲染层的值都要过一遍，避免脏数据落盘 */
 export function normalizeSettings(input, base = DEFAULT_SETTINGS) {
   const s = input && typeof input === 'object' ? input : {};
@@ -107,6 +136,7 @@ export function normalizeSettings(input, base = DEFAULT_SETTINGS) {
     lineHeight: num(s.lineHeight, base.lineHeight, 1.5, 2.4),
     showChapterNumbers: typeof s.showChapterNumbers === 'boolean' ? s.showChapterNumbers : base.showChapterNumbers === true,
     locale: oneOf(s.locale, ['zh-CN', 'en'], base.locale),
+    writingRules: normalizeWritingRules(s.writingRules, base.writingRules),
     ...validateExtensions(s),
     model: {
       providerId,

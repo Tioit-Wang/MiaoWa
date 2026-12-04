@@ -309,6 +309,7 @@ async function loadBook(id) {
   window.MW_CURRENT_BOOK_ID = BOOK.id;
   window.MW_EDITOR_TOOLS.clockBook(BOOK.id);
   void window.MW_AI?.setBook(BOOK.id).catch(e => toast('恢复对话历史失败：' + e.message));
+  window.MW_WRITING_TOOLS?.onBookOpen?.();
 
   $('#shelf').classList.remove('is-active');
   $('#studio').classList.add('is-active');
@@ -340,6 +341,7 @@ function showShelf() {
   closeEntity();
   BOOK = null;
   window.MW_CURRENT_BOOK_ID = null;
+  window.MW_WRITING_TOOLS?.onChapterLoad();
   window.MW_EDITOR_TOOLS.clockBook(null);
   refreshDailyGoal(null);
   $('#studio').classList.remove('is-active');
@@ -691,11 +693,20 @@ async function changeChapterState(state) {
 function currentChapter() {
   return BOOK?.chapters?.[S.chapter] || null;
 }
+window.MW_CURRENT_CHAPTER_ID = () => currentChapter()?.id ?? null;
+
+function editorSnapshot(doc) {
+  const clone = doc.cloneNode(true);
+  clone.querySelector(':scope > .wt-cand')?.remove();
+  return clone;
+}
 
 function captureChapter() {
   const doc = $('#doc');
-  if (!doc || !canEditChapter() || doc.innerHTML === editorMarkup) return false;
-  const ch = currentChapter(), h1 = doc.querySelector('h1');
+  if (!doc || !canEditChapter()) return false;
+  const clone = editorSnapshot(doc), markup = clone.innerHTML;
+  if (markup === editorMarkup) return false;
+  const ch = currentChapter(), h1 = clone.querySelector('h1');
   const title = h1?.textContent;
   if (title && title !== ch.title && title.trim()) {
     ch.title = title.trim();
@@ -703,11 +714,10 @@ function captureChapter() {
     if (label) label.textContent = ch.title;
     $('#crumb-chapter').textContent = ch.title;
   }
-  const clone = doc.cloneNode(true);
   clone.querySelector('h1')?.remove();
   ch.content = clone.innerHTML.trim() === '<br>' ? '' : clone.innerHTML;
   ch.words = textLen(clone.textContent);
-  editorMarkup = doc.innerHTML;
+  editorMarkup = markup;
   return true;
 }
 
@@ -724,6 +734,7 @@ function switchChapter(i) {
 
 function loadChapter(i, render = true) {
   if (!BOOK) return;
+  window.MW_WRITING_TOOLS?.onChapterLoad();
   S.chapter = Math.max(0, Math.min(i, BOOK.chapters.length - 1));
   const ch = currentChapter(), doc = $('#doc');
   doc.innerHTML = ch ? '<h1>' + esc(ch.title) + '</h1>' + (ch.content || '<p><br></p>') : '';
@@ -759,7 +770,7 @@ function syncBookFromDisk(fresh) {
     else S.entity.idx = idx;
   }
   const next = BOOK.chapters[nextIndex];
-  if (next && next.title === previous.title && next.content === previous.content && $('#doc').innerHTML === editorMarkup) {
+  if (next && next.title === previous.title && next.content === previous.content && editorSnapshot($('#doc')).innerHTML === editorMarkup) {
     S.chapter = nextIndex;
     syncChapterEditor();
   } else {
@@ -774,7 +785,7 @@ function syncBookFromDisk(fresh) {
 function updateCounts() {
   if (S.entity) return;
   const doc = $('#doc'), ch = currentChapter();
-  const clone = doc.cloneNode(true);
+  const clone = editorSnapshot(doc);
   clone.querySelector('h1')?.remove();
   const n = ch?.state === 'published' ? ch.words ?? 0 : textLen(clone.textContent);
   const fc = $('#foot-chars');
@@ -818,7 +829,7 @@ function bindEditor() {
   doc.addEventListener('input', () => {
     if (!canEditChapter()) return;
     window.MW_EDITOR_TOOLS.input();
-    const n = textLen(doc.innerText);
+    const n = textLen(editorSnapshot(doc).textContent);
     const delta = n - speed.lastChars;
     if (delta > 0) speed.events.push({ t: Date.now(), d: delta });
     speed.lastChars = n;
@@ -830,6 +841,12 @@ function bindEditor() {
   $('#chapter-state')?.addEventListener('change', e => { void changeChapterState(e.target.value); });
   $('#retry-book-read')?.addEventListener('click', () => { void retryBookRead(); });
 }
+
+// 工具（标点整理 / 划词替换 / 撤销）直接改了正文：重新计数、标记未保存、触发自动保存
+window.MW_WRITING_TOOLS_AFTER_EDIT = () => {
+  if (!canEditChapter()) return;
+  if (captureChapter()) { updateCounts(); scheduleSave(); }
+};
 
 /* 章节新增 / 重命名 */
 function addChapter({vol, at} = {}) {
@@ -900,6 +917,11 @@ function toggleAi() {
   applyAiWidth();
   syncPanelBtns();
 }
+
+window.MW_OPEN_AI = () => {
+  if (body.classList.contains('focus-mode')) setFocus(false);
+  else if (body.classList.contains('ai-off')) toggleAi();
+};
 
 function setFocus(on) {
   body.classList.toggle('focus-mode', on);
@@ -1644,10 +1666,11 @@ async function bootShell() {
   };
 
   // 设置落盘后生效
-  window.MW_APPLY_SETTINGS = () => {
+  window.MW_APPLY_SETTINGS = (next) => {
     // settings.js 已经处理了主题/字号/语言，这里只做应用层需要跟着变的事
     applyAiWidth();
     window.MW_MODEL_PICKER?.sync();
+    window.MW_WRITING_TOOLS?.onSettings?.(next || window.MW_SETTINGS?.getSaved?.() || null);
   };
 
   // 加载设置：先应用，再决定要不要弹引导
@@ -1662,9 +1685,16 @@ async function bootShell() {
     window.MW_SETTINGS?.apply(settings);
     if (settings.locale && window.MW_I18N) window.MW_I18N.setLocale(settings.locale);
   }
-  window.MW_SETTINGS?.mount();
-  window.MW_AI?.mount();
-  window.MW_MODEL_PICKER?.mount();
+  for (const step of [
+    () => window.MW_SETTINGS?.mount(),
+    () => window.MW_AI?.mount(),
+    () => window.MW_MODEL_PICKER?.mount(),
+    () => window.MW_WRITING_TOOLS?.mount(),
+  ]) {
+    // 各模块互不阻塞：一个面板挂不上，不该拖垮整个工作台
+    try { step(); } catch (e) { console.error(e); toast('面板初始化失败：' + (e?.message || e)); }
+  }
+  try { window.MW_WRITING_TOOLS?.onSettings?.(settings); } catch (e) { console.error(e); }
 
   if (!settings || settings.onboardingDone !== true) {
     window.MW_ONBOARDING?.maybeShow();

@@ -1,4 +1,12 @@
 const { contextBridge, ipcRenderer } = require('electron');
+let textSeq = 0;
+const textStreams = new Map();
+let textListening = false;
+function listenForText() {
+  if (textListening) return;
+  ipcRenderer.on('ai:text', (_event, msg) => textStreams.get(msg.id)?.(msg));
+  textListening = true;
+}
 
 /* ============================================================
    妙蛙写作 · 预加载桥
@@ -36,6 +44,11 @@ contextBridge.exposeInMainWorld('miaowa', {
     openDirectory: () => ipcRenderer.invoke('project-skills:openDirectory'),
   },
 
+  writing: {
+    listRounds: id => ipcRenderer.invoke('writing:rounds:list', { id }),
+    saveRound: (id, round) => ipcRenderer.invoke('writing:rounds:save', { id, round }),
+  },
+
   /* AI */
   ai: {
     test: (settings) => ipcRenderer.invoke('ai:test', { settings }),
@@ -60,6 +73,35 @@ contextBridge.exposeInMainWorld('miaowa', {
       const handler = (_e, payload) => fn(payload);
       ipcRenderer.on('ai:event', handler);
       return () => ipcRenderer.removeListener('ai:event', handler);
+    },
+    /** 纯文本流：单轮、无工具，不进会话历史。返回 { on(fn), abort() } */
+    stream: (payload) => {
+      listenForText();
+      const id = 't' + (++textSeq);
+      const listeners = new Set();
+      const emit = (msg) => {
+        if (!textStreams.has(id)) return;
+        if (msg.type !== 'delta') textStreams.delete(id);
+        for (const fn of listeners) { try { fn(msg); } catch {} }
+        if (msg.type !== 'delta') listeners.clear();
+      };
+      textStreams.set(id, emit);
+      const start = ipcRenderer.invoke('ai:stream', { id, kind: payload?.kind, model: payload?.model, profileId: payload?.profileId, prompt: payload?.prompt });
+      void start.then(
+        reply => { if (!reply?.ok) emit({ type: 'error', error: reply?.error || '无法开始生成' }); },
+        err => emit({ type: 'error', error: err?.message || String(err) }),
+      );
+      return {
+        on(fn) {
+          if (textStreams.has(id)) listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+        abort() {
+          if (!textStreams.has(id)) return;
+          emit({ type: 'aborted' });
+          void start.then(reply => reply?.ok && ipcRenderer.invoke('ai:stream:abort', { id })).catch(() => {});
+        },
+      };
     },
   },
 

@@ -12,6 +12,8 @@ import { discoverModels } from './ai/discovery.js';
 import { ModelMetadata } from './ai/model-metadata.js';
 import {exportZip, importZip} from './backup.js';
 import { AiSessionStore } from './ai/session-store.js';
+import { createTextRunner } from './ai/text-runner.js';
+import { sanitizeRound, sanitizeBookId } from './writing/rounds.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isDev = !app.isPackaged;
@@ -321,6 +323,13 @@ app.whenReady().then(() => {
   ai.setProxy(liveNetwork.fetch.bind(liveNetwork));
   let networkReady = applyNetworkSettings(liveNetwork, settingsStore.get().network).then(() => null, e => e);
   const probeNetwork = session.fromPartition('miaowa-settings-probe');
+  /** 纯文本流（划词改进 / 灵感会）：单轮、无工具，不进会话历史 */
+  const textRunner = createTextRunner({
+    metadata,
+    settingsFor: model => settingsStore.runtime(model ? { model } : undefined),
+    fetchFor: () => liveNetwork.fetch.bind(liveNetwork),
+  });
+
   const fetchForDraft = async settings => {
     await applyNetworkSettings(probeNetwork, settings.network);
     return probeNetwork.fetch.bind(probeNetwork);
@@ -506,6 +515,75 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle('ai:abort', async (_e, { sessionId } = {}) => ({ ok: await ai.abort(sessionId) }));
+
+  /* ---------------- 纯文本流（划词改进 / 灵感会） ---------------- */
+  const textRuns = new Map();
+  ipcMain.handle('ai:stream', async (e, payload = {}) => {
+    try {
+      if (!agentSender(e)) throw new Error('不允许的调用来源');
+      const error = await networkReady;
+      if (error) throw error;
+      const id = payload?.id;
+      if (typeof id !== 'string' || !/^t\d{1,16}$/.test(id)) throw new Error('生成请求无效');
+      const sender = e.sender;
+      const key = sender.id + ':' + id;
+      if (textRuns.has(key)) throw new Error('生成请求已存在');
+      const handle = textRunner({
+        kind: payload.kind,
+        model: String(payload.model || ''),
+        profileId: typeof payload.profileId === 'string' ? payload.profileId : '',
+        prompt: String(payload.prompt || '').slice(0, 20000),
+      });
+      textRuns.set(key, handle);
+      handle.on((ev) => {
+        if (ev.type !== 'delta') textRuns.delete(key);
+        try { sender.send('ai:text', { id, ...ev }); } catch { /* 窗口没了 */ }
+      });
+      return { ok: true, id };
+    } catch (err) {
+      return { ok: false, error: humanizeError(err?.message || String(err)) };
+    }
+  });
+  ipcMain.handle('ai:stream:abort', async (e, { id } = {}) => {
+    if (!agentSender(e)) throw new Error('不允许的调用来源');
+    const key = e.sender.id + ':' + id;
+    const handle = textRuns.get(key);
+    if (handle) { handle.abort(); textRuns.delete(key); }
+    return { ok: true };
+  });
+
+  /* ---------------- 灵感会：按作品留档 ---------------- */
+  ipcMain.handle('writing:rounds:list', async (e, { id } = {}) => {
+    if (!agentSender(e) || typeof id !== 'string' || !id) throw new Error('请先打开本书。');
+    const file = path.join(dataDir, 'rounds', sanitizeBookId(id) + '.json');
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      return { ok: true, items: Array.isArray(raw?.items) ? raw.items : [] };
+    } catch {
+      return { ok: true, items: [] };
+    }
+  });
+  ipcMain.handle('writing:rounds:save', async (e, { id, round } = {}) => {
+    if (!agentSender(e) || typeof id !== 'string' || !id) throw new Error('请先打开本书。');
+    const clean = sanitizeRound(round);
+    if (!clean) throw new Error('这一轮内容无效。');
+    const dir = path.join(dataDir, 'rounds');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, sanitizeBookId(id) + '.json');
+    let items = [];
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'))?.items;
+      if (Array.isArray(raw)) items = raw.filter(r => r && typeof r.id === 'string');
+    } catch { /* 无历史轮次 */ }
+    const index = items.findIndex(r => r.id === clean.id);
+    if (index < 0) items.unshift(clean);
+    else items[index] = clean;
+    items = items.slice(0, 100);
+    const tmp = file + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ items }, null, 2), 'utf8');
+    fs.renameSync(tmp, file);
+    return { ok: true };
+  });
 
   ipcMain.handle('ai:catalog', async () => ({
     ok: true,

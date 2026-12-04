@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="./ai-panel.css">
 <link rel="stylesheet" href="./model-picker.css">
 <link rel="stylesheet" href="./chapter-history.css">
+<link rel="stylesheet" href="./writing-tools.css">
 </head>
 <body>
 
@@ -161,6 +162,9 @@
                 <button type="button" class="pill-btn" id="btn-chapter-history" aria-label="章节版本历史" title="章节版本历史">
                   <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5v5h5M3.7 9a8.5 8.5 0 1 1 .5 7M12 7v5l3.4 2"/></svg>
                 </button>
+                <button class="pill-btn" id="btn-rules" title="用语标记（全局设置）：实时提示高频句式">用语标记<span id="rule-badge" hidden></span></button>
+                <button class="pill-btn" id="btn-punct" title="把中文语境里的半角标点改为中文标点">标点整理</button>
+                <button class="pill-btn" id="btn-brain" title="多个模型同时回答一个问题，每一轮都留档">灵感会</button>
                 <button class="pill-btn" id="btn-review" title="AI 审核">
                   <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3">
                     <path d="M2.5 7.2 5.4 10l6-6.4"/>
@@ -212,6 +216,7 @@
             </span>
 
             <div class="right">
+              <button class="item" id="tool-undo" type="button" hidden>撤销上次修改</button>
               <span class="item"><span class="save-dot" id="save-dot"></span><span id="save-text" role="status">已保存</span>
                 <button id="retry-book-read" type="button" hidden>重试读取</button>
               </span>
@@ -235,6 +240,20 @@
 
           <!-- ── 会话消息区：由 ai-panel.js 动态填充 ── -->
           <div class="ai-messages" id="ai-messages"></div>
+
+          <div class="ai-pane" id="wt-brain-pane" hidden>
+            <div class="wt-round-bar"><span>轮次</span><select id="wt-round-select" aria-label="历史轮次"></select><span style="margin-left:auto" id="wt-round-meta"></span></div>
+            <div class="wt-ans-nav" id="wt-ans-nav">
+              <button type="button" id="wt-ans-prev" aria-label="上一条回答">‹</button>
+              <span id="wt-ans-pos">—</span>
+              <span class="wt-dots" id="wt-ans-dots"></span>
+              <button type="button" id="wt-ans-next" aria-label="下一条回答">›</button>
+              <span class="hint" id="wt-ans-hint"></span>
+            </div>
+            <div class="wt-round-body" id="wt-round-body"></div>
+            <div id="wt-brain-ask"></div>
+          </div>
+
 
           <!-- ── 输入框 ── -->
           <div class="composer">
@@ -286,6 +305,61 @@
 <div class="focus-hint">Ctrl+\ 退出专注</div>
 <div class="toast" id="toast"></div>
 
+<!-- 划词改进：贴着选区的要求卡 -->
+<section class="wt-ask" id="wt-ask" role="dialog" aria-label="改写选区" hidden>
+  <div class="wt-ask-head"><span>改写选区</span><span class="wt-pill-tag" id="wt-scope">—</span><span style="margin-left:auto"><button class="wt-btn ghost" id="wt-ask-close" type="button" aria-label="关闭" style="height:20px;padding:0 5px">×</button></span></div>
+  <blockquote class="wt-ask-quote" id="wt-quote"></blockquote>
+  <textarea class="wt-ask-input" id="wt-task" rows="2" maxlength="500" placeholder="想怎么改？比如：更克制，保留悬念。Ctrl + Enter 发送"></textarea>
+  <div class="wt-chips" id="wt-chips">
+    <button class="wt-chip" type="button" data-preset="在不改变意思的前提下润色，保留原有节奏。">润色</button>
+    <button class="wt-chip" type="button" data-preset="压缩到更短，保留关键信息。">压缩</button>
+    <button class="wt-chip" type="button" data-preset="增强画面感，不增加新情节。">增强画面</button>
+    <button class="wt-chip" type="button" data-preset="只调整语序和断句，不动用词。">调整节奏</button>
+  </div>
+  <div class="wt-ask-bar">
+    <div class="wt-bar-item">
+      <button class="wt-chip-btn" id="wt-ask-model" type="button" aria-haspopup="menu" aria-expanded="false"><span id="wt-model-name">模型</span><svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 4.6 6 7.4l3-2.8"/></svg></button>
+      <div class="wt-pop" id="wt-model-pop" role="menu" hidden></div>
+    </div>
+    <div class="wt-bar-item">
+      <button class="wt-chip-btn" id="wt-ask-level" type="button" aria-haspopup="menu" aria-expanded="false"><span id="wt-level-name">发散 · 平衡</span><svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 4.6 6 7.4l3-2.8"/></svg></button>
+      <div class="wt-pop" id="wt-level-pop" role="menu" hidden></div>
+    </div>
+    <button class="wt-chip-btn is-off" id="wt-ask-context" type="button" aria-pressed="false" title="把相邻段落一起发给模型">带上下文</button>
+    <button class="wt-send-btn" id="wt-send" type="button" title="发送（Ctrl + Enter）" disabled><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7 11.4V2.6M3.4 6.2 7 2.6l3.6 3.6"/></svg></button>
+  </div>
+  <div class="wt-ask-note" id="wt-note">原文不会先改，生成后在正文原位对照</div>
+</section>
+
+<!-- 用语标记：全局设置 -->
+<dialog class="wt-dialog" id="rules-dialog" aria-labelledby="rules-title">
+  <div class="wt-dlg-head"><h2 id="rules-title">用语标记</h2><p>全局设置 · 对所有作品生效；只做提示，不改正文，也不影响正文能否编辑</p></div>
+  <div class="wt-dlg-body">
+    <label class="wt-row" style="gap:8px;margin-bottom:8px"><input type="checkbox" id="wt-show" checked> <span style="font-size:12.5px">在正文实时显示命中高亮</span></label>
+    <div class="wt-templates" id="wt-templates" aria-label="常用规则模板">
+      <button class="wt-template" type="button" data-rule='["转折对照","pair","不是…而是"]'>不是…而是</button>
+      <button class="wt-template" type="button" data-rule='["转折对照","pair","不但…而且"]'>不但…而且</button>
+      <button class="wt-template" type="button" data-rule='["常见动作词","word","下意识"]'>下意识</button>
+      <button class="wt-template" type="button" data-rule='["常见动作词","word","静静"]'>静静</button>
+    </div>
+    <div id="wt-rule-list"></div>
+    <form class="wt-form" id="wt-form">
+      <div class="wt-form-row"><input id="wt-name" maxlength="30" placeholder="规则名，如：高频动作词" aria-label="规则名称"><select id="wt-kind" aria-label="规则类型"><option value="word">词语</option><option value="pair">同句句式</option></select></div>
+      <input id="wt-pattern" maxlength="120" placeholder="词语，例如：下意识" aria-label="匹配内容">
+      <div class="wt-form-row" style="align-items:center"><span id="wt-hint" class="wt-note" style="flex:1;margin:0">精确匹配，区分前后文</span><button class="wt-btn" type="submit">添加规则</button></div>
+      <span id="wt-error" class="wt-note is-error" role="alert"></span>
+    </form>
+  </div>
+  <div class="wt-dlg-foot"><span class="wt-note" style="margin:0">规则保存在全局设置，换书后仍有效</span><span class="spacer"></span><button class="wt-btn" id="rules-close" type="button">完成</button></div>
+</dialog>
+
+<!-- 标点整理 -->
+<dialog class="wt-dialog" id="punct-dialog" aria-labelledby="punct-title">
+  <div class="wt-dlg-head"><h2 id="punct-title">标点整理</h2><p id="punct-summary"></p></div>
+  <div class="wt-dlg-body"><div class="wt-diff" id="punct-diff"></div></div>
+  <div class="wt-dlg-foot"><span class="wt-note" style="margin:0">只处理中文语境下的半角标点，链接、数字与英文不转换</span><span class="spacer"></span><button class="wt-btn" id="punct-cancel" type="button">取消</button><button class="wt-btn primary" id="punct-apply" type="button">应用</button></div>
+</dialog>
+
 <svg aria-hidden="true" width="0" height="0" style="position:absolute"><symbol id="icon-settings" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"><path d="m9.7 3-.6 2.3-1.8 1L5 5.7 2.8 9.5l1.7 1.7v1.7l-1.7 1.7L5 18.4l2.3-.6 1.8 1 .6 2.2h4.6l.6-2.2 1.8-1 2.3.6 2.2-3.8-1.7-1.7v-1.7l1.7-1.7L19 5.7l-2.3.6-1.8-1-.6-2.3z"/><circle cx="12" cy="12" r="3.2"/></symbol></svg>
 <script src="./i18n.js"></script>
 <script src="./model-profiles-ui.js"></script>
@@ -302,6 +376,7 @@
 <script src="./editor-tools.js"></script>
 <script src="./nav-context.js"></script>
 <script src="./daily-goal.js"></script>
+<script src="./writing-tools.js"></script>
 <script src="./app.js"></script>
 </body>
 </html>
